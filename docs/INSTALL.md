@@ -104,7 +104,20 @@ On first start Central creates an `owner` account. Set
 one from the console. Change it after signing in.
 
 The development build applies the SQLite schema. The PostgreSQL schema is not
-written yet; do not run this against Postgres and call it supported.
+wired; do not run this against Postgres and call it supported.
+
+To check Central's HTTP flow end to end, run the smoke test. It starts a
+throwaway instance on port 19090 with a deterministic signing key, creates a
+plan, two businesses and an invoice, records and replays a payment, asserts
+the refusals, proves a second business cannot read or pay the first
+business's invoice, and issues a licence:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central.ps1 `
+  -CentralExe .\target\debug\netcore-central.exe
+```
+
+The signing key in that script exists only for the smoke run. Never reuse it.
 
 ## 5. Run the console
 

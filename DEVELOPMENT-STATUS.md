@@ -11,21 +11,19 @@ not built, tested, or booted, it says so.
 | Unit tests | `cargo test --workspace` — 58 passed, 0 failed: 42 core, 7 api, 5 agent, 4 central |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
-| Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, login, `/auth/me` reports Community on the mock adapter, interfaces, system status, customers, anonymous request rejected with 401 |
+| Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
+| Central HTTP smoke | `scripts/smoke-central.ps1` against the built binary and a throwaway SQLite file: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature |
 | CLI entry point | `netcore --help` lists login, status, interfaces, customers, invoices, pay, backup, license |
 | Console builds | `npm run build` — TypeScript and Vite green, 44 modules, 212.63 kB JS / 15.97 kB CSS in `web/dist` |
 | Host facts | `ENVIRONMENT-REPORT.md`; probed, not assumed |
 | Rust toolchain | `rustc 1.100.1` GNU host; MinGW-w64 16.2.0 at `%USERPROFILE%\.netcore-toolchain\mingw` supplies `dlltool` and the C compiler for `rusqlite` |
 | Node toolchain | `node v26.14.0`, `npm 11.21.3` (portable, no system install) |
-| Git | portable 2.56.1; repository initialised, first commit `8d6e17e` |
+| Git | portable 2.56.1; repository initialised, first commit `8d6e17e`, verified milestone `36e79bf` |
 
 ## Built and compiled, not yet verified end to end
 
-- `netcore-central`: compiles and its tenant-scope unit tests pass. The HTTP
-  server has not been started as a process, and no request-level test drives
-  login, business registration, invoicing or licence issuance.
 - `netcore-cli`: compiles and its help surface runs. The commands themselves
-  have not been exercised against a live agent; only `/help` is recorded.
+  have not been exercised against a live agent; only `--help` is recorded.
 - Web console: the production bundle builds, but it has not been exercised in
   a browser against a running agent. The WebSocket telemetry feed has never
   been observed.
@@ -33,6 +31,8 @@ not built, tested, or booted, it says so.
   unit tests. Restoring a file taken from a real router has not been done.
 - Linux system adapter: compiled, never executed. Only the mock adapter has
   served requests on this host.
+- Central on PostgreSQL: the SQLite form is smoke-tested; the PostgreSQL
+  schema with row-level security has never been applied to a server.
 
 ## Not built
 
@@ -82,15 +82,14 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Write request-level tests against the agent's mock adapter: login,
-   unlicensed-Community refusal of paid modules, expired-licence behaviour,
-   and tenant scoping.
-2. Start Central with a test signing key and drive the HTTP flow: owner login,
-   business create, invoice issue, manual payment, licence issuance and
-   verification by the agent's public key.
-3. Exercise the CLI commands against the smoke agent, not just `--help`.
-4. Serve `web/dist` through the nginx config and drive the console in a
+1. Write request-level tests against the agent's mock adapter: licensing gates
+   (unlicensed Community refusal of paid modules, expired licence) and tenant
+   scoping, in the same style as the Central smoke.
+2. Exercise the CLI commands against a live agent, not just `--help`.
+3. Serve `web/dist` through the nginx config and drive the console in a
    browser; record the WebSocket feed result.
-5. Wire Central to PostgreSQL, apply the RLS schema, and run the same tenant
+4. Wire Central to PostgreSQL, apply the RLS schema, and run the same tenant
    isolation tests against it.
-6. Build and boot an image on a Linux runner, then write the result here.
+5. Build and boot an image on a Linux runner, then write the result here.
+6. Write the Tauri Windows manager source. Building the installer stays
+   blocked on this host (no MSVC/WebView2, no elevation).

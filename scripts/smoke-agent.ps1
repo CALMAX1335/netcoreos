@@ -68,10 +68,46 @@ function Call-Api {
     Invoke-RestMethod @req
 }
 
+function Expect-Status {
+    param([scriptblock]$Call, [int]$Status, [string]$Label)
+    try {
+        & $Call | Out-Null
+        throw "$Label unexpectedly succeeded"
+    } catch {
+        $code = $null
+        if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+        if ($code -ne $Status) {
+            throw "$Label expected HTTP $Status, got $code ($($_.Exception.Message))"
+        }
+        $Label + "  ok  HTTP $Status"
+    }
+}
+
+function Error-Code {
+    param([scriptblock]$Call)
+    try { & $Call | Out-Null } catch {
+        $text = $null
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $text = $_.ErrorDetails.Message
+        } elseif ($_.Exception.Response) {
+            $stream = $_.Exception.Response.GetResponseStream()
+            if ($stream) {
+                $reader = New-Object System.IO.StreamReader($stream)
+                $text = $reader.ReadToEnd()
+            }
+        }
+        if (-not $text) { return $null }
+        try { return ($text | ConvertFrom-Json).error.code } catch { return $text }
+    }
+    return $null
+}
+
 $failed = $false
 try {
     $health = Wait-Health
     "healthz            ok  product=$($health.product) version=$($health.version)"
+
+    Expect-Status { Call-Api POST "/auth/login" @{ username = "admin"; password = "wrong-password" } } 401 "wrong password"
 
     $login = Call-Api POST "/auth/login" @{ username = "admin"; password = $password }
     if (-not $login.token) { throw "login returned no token" }
@@ -92,6 +128,16 @@ try {
     $customers = Call-Api GET "/billing/customers?limit=5" $null $token
     "billing/customers  ok  count=$($customers.customers.Count)"
 
+    # Community edition: core network works (interfaces above), paid modules
+    # are refused by the server, not merely hidden in the UI.
+    $featureCode = Error-Code { Call-Api POST "/hotspot/users" @{
+        username = "smoke-user"; password = "Smoke-Pass-2026"; package_id = "pkg-none"
+    } $token }
+    if ($featureCode -ne "feature_not_entitled") {
+        throw "expected feature_not_entitled from a paid module, got '$featureCode'"
+    }
+    "paid module gate   ok  403 feature_not_entitled"
+
     $denied = $false
     try {
         Call-Api GET "/billing/expenses" $null $null | Out-Null
@@ -100,6 +146,9 @@ try {
     }
     if (-not $denied) { throw "unauthenticated request was not rejected with 401" }
     "anonymous request  ok  rejected with 401"
+
+    Call-Api POST "/auth/logout" $null $token | Out-Null
+    Expect-Status { Call-Api GET "/auth/me" $null $token } 401 "revoked session"
 }
 catch {
     $failed = $true
