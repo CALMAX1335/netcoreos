@@ -60,15 +60,29 @@ tar -xJf "$WORK/$ARCHIVE" -C "$WORK/imagebuilder" --strip-components=1
 
 cd "$WORK/imagebuilder"
 
+# The agent is a static musl binary baked into the overlay. It is not fetched
+# from a package feed: the image must be reproducible from this tree.
+AGENT="$ROOT/openwrt/overlay/usr/sbin/netcore-agent"
+[ -f "$AGENT" ] || die "missing $AGENT — cross-compile it first:
+  rustup target add x86_64-unknown-linux-musl
+  cargo build --release -p netcore-agent --target x86_64-unknown-linux-musl
+  cp target/x86_64-unknown-linux-musl/release/netcore-agent openwrt/overlay/usr/sbin/"
+file "$AGENT" | grep -q 'ELF' || die "$AGENT is not a Linux ELF binary"
+
 # Base packages. Core networking only; nothing commercial is required to boot.
 PACKAGES=""
 PACKAGES="$PACKAGES base-files ca-bundle dnsmasq-full dropbear firewall4"
 PACKAGES="$PACKAGES ip-full ipset iptables-nft nftables"
 PACKAGES="$PACKAGES kmod-nft-core kmod-nft-nat kmod-nft-offload"
 PACKAGES="$PACKAGES kmod-wireguard wireguard-tools"
-PACKAGES="$PACKAGES luci luci-ssl uhttpd uhttpd-mod-ubus"
+PACKAGES="$PACKAGES nginx"
 PACKAGES="$PACKAGES chrony logrotate"
-PACKAGES="$PACKAGES netcore-agent ${NETCORE_EXTRA_PACKAGES:-}"
+PACKAGES="$PACKAGES ${NETCORE_EXTRA_PACKAGES:-}"
+
+if [ -n "${NETCORE_IPK:-}" ]; then
+  say "adding package repository $NETCORE_IPK"
+  printf 'src netcore %s\n' "$NETCORE_IPK" >> repositories.conf
+fi
 
 FILES="$ROOT/openwrt/overlay"
 
@@ -78,8 +92,7 @@ make image \
   PACKAGES="$PACKAGES" \
   FILES="$FILES" \
   EXTRA_IMAGE_NAME="netcore" \
-  CONFIG_TARGET_PER_DEVICE_ROOTFS=y \
-  ${NETCORE_IPK:+--repository "$NETCORE_IPK"}
+  CONFIG_TARGET_PER_DEVICE_ROOTFS=y
 
 mkdir -p "$OUT"
 find bin/targets -type f \( -name '*.img.gz' -o -name '*.img' -o -name '*.iso' -o -name '*.manifest' -o -name '*.sha256' \) \

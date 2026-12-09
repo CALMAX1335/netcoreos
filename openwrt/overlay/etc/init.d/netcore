@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
 # NetCore OS agent service.
-# The agent binds to loopback; uhttpd proxies /api to it.
+# The agent binds to loopback; nginx proxies /api to it.
 
 START=95
 STOP=10
@@ -21,7 +21,7 @@ start_service() {
 	chmod 700 "$DATA_DIR"
 
 	if [ ! -s "$SECRET_FILE" ]; then
-		# 48 random bytes, hex encoded, mode 600. Never reused across flashes.
+		# 48 random bytes, hex encoded, mode 600. Unique per installation.
 		umask 077
 		head -c 48 /dev/urandom | hexdump -v -e '/1 "%02x"' > "$SECRET_FILE"
 		chmod 600 "$SECRET_FILE"
@@ -29,14 +29,15 @@ start_service() {
 
 	procd_open_instance
 	procd_set_param command "$PROG"
+	# The agent reads the secret from the file itself, so it never appears in
+	# the process list.
 	procd_set_param env \
 		NETCORE_BIND=127.0.0.1:8080 \
 		NETCORE_DATA_DIR="$DATA_DIR" \
 		NETCORE_DB="$DB_PATH" \
+		NETCORE_TOKEN_SECRET_FILE="$SECRET_FILE" \
 		NETCORE_TENANT="${NETCORE_TENANT:-local}" \
 		RUST_LOG=info
-	# The secret is read from the file by the agent itself, not exported into
-	# the process list.
 	procd_set_param file "$SECRET_FILE"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1

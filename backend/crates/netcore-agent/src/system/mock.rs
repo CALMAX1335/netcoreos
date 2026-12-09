@@ -138,7 +138,7 @@ impl SystemAdapter for MockSystem {
             iface.up = enabled;
         }
         if let Some(mtu) = patch.mtu {
-            if mtu < 576 || mtu > 9000 {
+            if !(576..=9000).contains(&mtu) {
                 return Err(SystemError::Invalid("mtu out of range".into()));
             }
             iface.mtu = mtu;
@@ -228,7 +228,9 @@ impl SystemAdapter for MockSystem {
 
     async fn add_nat_rule(&self, rule: NewNatRule) -> SysResult<()> {
         if rule.dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
-            return Err(SystemError::Invalid("dest_ip must be an IPv4 address".into()));
+            return Err(SystemError::Invalid(
+                "dest_ip must be an IPv4 address".into(),
+            ));
         }
         let mut s = self.state.write().expect("mock lock");
         let id = Self::bump(&mut s);
@@ -335,9 +337,9 @@ impl SystemAdapter for MockSystem {
 pub fn valid_mac(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
     parts.len() == 6
-        && parts.iter().all(|p| {
-            p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit())
-        })
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 #[allow(dead_code)]

@@ -109,8 +109,8 @@ fn load_license(cfg: &Config) -> (Entitlements, bool) {
 }
 
 fn seed_admin(db: &Db, cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
-    let count: i64 = db
-        .with_conn(|c| c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)))?;
+    let count: i64 =
+        db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)))?;
     if count > 0 {
         return Ok(());
     }
@@ -121,7 +121,8 @@ fn seed_admin(db: &Db, cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
             let mut rng = rand::thread_rng();
             let pw: String = (0..20)
                 .map(|_| {
-                    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+                    const CHARS: &[u8] =
+                        b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
                     CHARS[rng.gen_range(0..CHARS.len())] as char
                 })
                 .collect();

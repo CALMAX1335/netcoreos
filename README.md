@@ -20,40 +20,46 @@ manage businesses, plans, licences, routers, SMS credits and revenue.
 ```text
 NETCORE-OS/
   backend/            Rust workspace: core domain, router API, Central API, CLI
-  web-dashboard/      React + TypeScript dashboard served by the router
-  windows-manager/    Tauri 2 desktop application
-  netcore-central/    Central frontend (Vite/React) and deployment assets
-  firmware/           OpenWrt ImageBuilder config, overlay, build scripts
-  installer/          Live/install/recovery flow and first-boot wizard
-  branding/           Original SVG identity, tokens, wallpapers
-  database/           Migrations and seeds for SQLite and PostgreSQL
-  scripts/            Build, test, package
-  tests/              Cross-crate integration, security, billing, boot tests
-  documentation/      Manuals, API reference, security, development
-  releases/           Build artifacts and checksums (generated)
+  web/                React + TypeScript console served by the router
+  openwrt/            ImageBuilder script, procd init, first-boot defaults, package Makefile
+  branding/           Original SVG identity
+  database/           Router (SQLite) and Central schema migrations
+  docs/               API reference and install guide
+  .github/workflows/  CI and the manual image build
+  releases/           Build artifacts and checksums (generated; not present yet)
 ```
+
+The Windows manager and the Central frontend are not in this tree yet. They
+are listed in `DEVELOPMENT-STATUS.md` as work that has not been built, not as
+work that exists.
 
 ## Build
 
-Prerequisites and the exact commands are in `documentation/development/build.md`.
-Short version on a Linux host:
+Exact commands, including the Windows-without-elevation path, are in
+`docs/INSTALL.md`. Short version on a Linux host:
 
 ```bash
-./scripts/build-packages.sh     # backend + CLI
-./scripts/build-dashboard.sh    # web bundle
-./scripts/build-iso.sh          # OpenWrt ImageBuilder → ISO/IMG
-./scripts/run-tests.sh          # unit + integration
-./scripts/package-release.sh    # checksums + release tree
+cd backend && cargo build --release          # agent, Central, CLI
+cd web && npm ci && npm run build            # console bundle
+./openwrt/imagebuilder/build.sh              # OpenWrt ImageBuilder → IMG/ISO
+cargo test --workspace                       # unit and integration tests
 ```
 
-On Windows without elevation, the Rust backend, CLI and dashboard can be built
-and tested; the OS image cannot. See `ENVIRONMENT-REPORT.md`.
+The agent's HTTP surface can be checked without a router:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-agent.ps1
+```
+
+On Windows without elevation, the Rust backend, CLI and console can be built
+and tested; the OS image cannot. See `ENVIRONMENT-REPORT.md` and
+`DEVELOPMENT-STATUS.md`.
 
 ## Editions and licensing
 
 Core router functionality is never licensed, never expires and never depends
 on a network call. Paid modules are separately compiled services gated by
-signed entitlements. Details: `LICENSES.md`, `documentation/security/licensing.md`.
+signed entitlements. Details: `LICENSES.md` and `docs/API.md`.
 
 ## Status
 

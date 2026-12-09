@@ -171,11 +171,7 @@ impl Subscription {
     /// If the subscriber is still inside a paid period, the new period starts
     /// where the old one ends — payments never truncate paid time. If the
     /// subscription lapsed (grace or suspended), the new period starts today.
-    pub fn apply_payment(
-        &mut self,
-        today: NaiveDate,
-        period_days: u32,
-    ) -> CoreResult<NaiveDate> {
+    pub fn apply_payment(&mut self, today: NaiveDate, period_days: u32) -> CoreResult<NaiveDate> {
         if !self.state.renewable() {
             return Err(CoreError::SubscriptionInactive);
         }
@@ -296,9 +292,7 @@ mod tests {
     fn cancelled_subscription_rejects_payment() {
         let mut s = Subscription::new("s1", "t1", "c1", "p1", date(2026, 1, 1), 30, 3);
         s.cancel();
-        assert!(s
-            .apply_payment(date(2026, 1, 5), 30)
-            .is_err());
+        assert!(s.apply_payment(date(2026, 1, 5), 30).is_err());
     }
 
     #[test]

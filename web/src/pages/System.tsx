@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import { api, formatDate } from "../api";
 import {
   Badge,
@@ -250,7 +251,7 @@ export default function System() {
   );
 }
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
+function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
     <div className="flex items-center justify-between gap-4">
       <span className="text-xs uppercase tracking-wide text-muted">{label}</span>

@@ -39,20 +39,35 @@ impl Config {
         let dev_mode = std::env::var("NETCORE_DEV").as_deref() == Ok("1");
         let token_secret = match std::env::var("NETCORE_TOKEN_SECRET") {
             Ok(v) if v.len() >= 32 => v.into_bytes(),
-            Ok(_) => return Err(ConfigError::TooShort("NETCORE_TOKEN_SECRET", 32)),
-            Err(_) if dev_mode => {
-                use rand::RngCore;
-                let mut buf = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut buf);
-                tracing::warn!("NETCORE_DEV=1: generated an ephemeral token secret");
-                buf.to_vec()
+            Ok(_) => {
+                return Err(ConfigError::TooShort("NETCORE_TOKEN_SECRET", 32));
             }
-            Err(_) => return Err(ConfigError::Missing("NETCORE_TOKEN_SECRET")),
+            Err(_) => {
+                // The router keeps the secret in a root-only file and points
+                // here. Reading it directly keeps it out of the process list.
+                if let Ok(path) = std::env::var("NETCORE_TOKEN_SECRET_FILE") {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        ConfigError::Invalid("NETCORE_TOKEN_SECRET_FILE", e.to_string())
+                    })?;
+                    let value = raw.trim();
+                    if value.len() < 32 {
+                        return Err(ConfigError::TooShort("NETCORE_TOKEN_SECRET_FILE", 32));
+                    }
+                    value.as_bytes().to_vec()
+                } else if dev_mode {
+                    use rand::RngCore;
+                    let mut buf = [0u8; 32];
+                    rand::rngs::OsRng.fill_bytes(&mut buf);
+                    tracing::warn!("NETCORE_DEV=1: generated an ephemeral token secret");
+                    buf.to_vec()
+                } else {
+                    return Err(ConfigError::Missing("NETCORE_TOKEN_SECRET"));
+                }
+            }
         };
 
-        let data_dir = PathBuf::from(
-            std::env::var("NETCORE_DATA_DIR").unwrap_or_else(|_| "data".into()),
-        );
+        let data_dir =
+            PathBuf::from(std::env::var("NETCORE_DATA_DIR").unwrap_or_else(|_| "data".into()));
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| ConfigError::Invalid("NETCORE_DATA_DIR", e.to_string()))?;
 
@@ -75,7 +90,9 @@ impl Config {
                 .unwrap_or(8 * 3600),
             dev_mode,
             license_pubkey: std::env::var("NETCORE_LICENSE_PUBKEY").ok(),
-            license_path: std::env::var("NETCORE_LICENSE_FILE").ok().map(PathBuf::from),
+            license_path: std::env::var("NETCORE_LICENSE_FILE")
+                .ok()
+                .map(PathBuf::from),
             tenant_id: std::env::var("NETCORE_TENANT").unwrap_or_else(|_| "local".into()),
             version: env!("CARGO_PKG_VERSION").to_string(),
         })

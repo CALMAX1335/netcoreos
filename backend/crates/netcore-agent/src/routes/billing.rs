@@ -21,13 +21,24 @@ pub fn routes() -> Router<AppState> {
         .route("/billing/customers", get(customers).post(customer_create))
         .route(
             "/billing/customers/:id",
-            get(customer_get).patch(customer_update).delete(customer_delete),
+            get(customer_get)
+                .patch(customer_update)
+                .delete(customer_delete),
         )
         .route("/billing/packages", get(packages).post(package_create))
         .route("/billing/packages/:id", patch(package_update))
-        .route("/billing/subscriptions", get(subscriptions).post(subscription_create))
-        .route("/billing/subscriptions/:id/cancel", post(subscription_cancel))
-        .route("/billing/subscriptions/:id/activate", post(subscription_activate))
+        .route(
+            "/billing/subscriptions",
+            get(subscriptions).post(subscription_create),
+        )
+        .route(
+            "/billing/subscriptions/:id/cancel",
+            post(subscription_cancel),
+        )
+        .route(
+            "/billing/subscriptions/:id/activate",
+            post(subscription_activate),
+        )
         .route("/billing/invoices", get(invoices).post(invoice_create))
         .route("/billing/invoices/:id", get(invoice_get))
         .route("/billing/invoices/:id/issue", post(invoice_issue))
@@ -126,8 +137,11 @@ async fn customer_create(
         return Err(ApiError::validation("full_name must be 2-120 characters"));
     }
     let phone = body.phone.trim();
-    if phone.len() < 7 || phone.len() > 20
-        || !phone.chars().all(|c| c.is_ascii_digit() || "+ -()".contains(c))
+    if phone.len() < 7
+        || phone.len() > 20
+        || !phone
+            .chars()
+            .all(|c| c.is_ascii_digit() || "+ -()".contains(c))
     {
         return Err(ApiError::validation("phone is not a valid number"));
     }
@@ -137,10 +151,7 @@ async fn customer_create(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let account = format!(
-        "ACC-{:06}",
-        rand::random::<u32>() % 1_000_000
-    );
+    let account = format!("ACC-{:06}", rand::random::<u32>() % 1_000_000);
     let now = now_iso();
     state
         .db
@@ -156,7 +167,13 @@ async fn customer_create(
             )
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "customer.create", Some(&account), Some(name), None);
+    state.audit(
+        Some(&user),
+        "customer.create",
+        Some(&account),
+        Some(name),
+        None,
+    );
     Ok(Json(json!({"id": id, "account_number": account})))
 }
 
@@ -351,9 +368,11 @@ async fn customer_delete(
     let invoices: i64 = state
         .db
         .with_conn(|c| {
-            c.query_row("SELECT COUNT(*) FROM invoices WHERE customer_id = ?1", [&id], |r| {
-                r.get(0)
-            })
+            c.query_row(
+                "SELECT COUNT(*) FROM invoices WHERE customer_id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
         })
         .map_err(ApiError::from)?;
     if invoices > 0 {
@@ -442,7 +461,11 @@ async fn package_create(
         "hotspot" => PackageKind::Hotspot,
         "pppoe" => PackageKind::Pppoe,
         "static" => PackageKind::Static,
-        _ => return Err(ApiError::validation("kind must be hotspot, pppoe or static")),
+        _ => {
+            return Err(ApiError::validation(
+                "kind must be hotspot, pppoe or static",
+            ))
+        }
     };
     let pkg = InternetPackage {
         id: uuid::Uuid::new_v4().to_string(),
@@ -474,13 +497,29 @@ async fn package_create(
                   down_kbps, up_kbps, grace_days, active, created_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,1,?12)",
                 rusqlite::params![
-                    pkg.id, state.tenant, pkg.name, kind_str, pkg.price.cents(), pkg.currency,
-                    pkg.period_days, pkg.data_cap_mb, pkg.down_kbps, pkg.up_kbps, pkg.grace_days, created
+                    pkg.id,
+                    state.tenant,
+                    pkg.name,
+                    kind_str,
+                    pkg.price.cents(),
+                    pkg.currency,
+                    pkg.period_days,
+                    pkg.data_cap_mb,
+                    pkg.down_kbps,
+                    pkg.up_kbps,
+                    pkg.grace_days,
+                    created
                 ],
             )
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "package.create", Some(&pkg.id), Some(&pkg.name), None);
+    state.audit(
+        Some(&user),
+        "package.create",
+        Some(&pkg.id),
+        Some(&pkg.name),
+        None,
+    );
     Ok(Json(json!({"id": pkg.id, "name": pkg.name})))
 }
 
@@ -684,14 +723,25 @@ async fn subscription_create(
                   current_period_end, grace_days, auto_renew, created_at)
                  VALUES (?1,?2,?3,?4,'pending',?5,?6,?7,1,?8)",
                 rusqlite::params![
-                    sub.id, state.tenant, sub.customer_id, sub.package_id,
-                    sub.current_period_start.to_string(), sub.current_period_end.to_string(),
-                    sub.grace_days, now_iso()
+                    sub.id,
+                    state.tenant,
+                    sub.customer_id,
+                    sub.package_id,
+                    sub.current_period_start.to_string(),
+                    sub.current_period_end.to_string(),
+                    sub.grace_days,
+                    now_iso()
                 ],
             )
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "subscription.create", Some(&sub.id), None, None);
+    state.audit(
+        Some(&user),
+        "subscription.create",
+        Some(&sub.id),
+        None,
+        None,
+    );
     Ok(Json(json!({
         "id": sub.id,
         "state": "pending",
@@ -719,7 +769,9 @@ async fn subscription_cancel(
         })
         .map_err(ApiError::from)?;
     if changed == 0 {
-        return Err(ApiError::not_found("subscription not found or already cancelled"));
+        return Err(ApiError::not_found(
+            "subscription not found or already cancelled",
+        ));
     }
     state.audit(Some(&user), "subscription.cancel", Some(&id), None, None);
     Ok(Json(json!({"ok": true})))
@@ -758,7 +810,9 @@ async fn subscription_activate(
         })
         .map_err(ApiError::from)?;
     if changed == 0 {
-        return Err(ApiError::conflict("subscription is not awaiting activation"));
+        return Err(ApiError::conflict(
+            "subscription is not awaiting activation",
+        ));
     }
     state.audit(Some(&user), "subscription.activate", Some(&id), None, None);
     Ok(Json(json!({"ok": true})))
@@ -845,7 +899,11 @@ async fn invoice_create(
     let exists: i64 = state
         .db
         .with_conn(|c| {
-            c.query_row("SELECT COUNT(*) FROM customers WHERE id = ?1", [&body.customer_id], |r| r.get(0))
+            c.query_row(
+                "SELECT COUNT(*) FROM customers WHERE id = ?1",
+                [&body.customer_id],
+                |r| r.get(0),
+            )
         })
         .map_err(ApiError::from)?;
     if exists == 0 {
@@ -919,7 +977,13 @@ async fn invoice_create(
             Ok(())
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "invoice.create", Some(&number), Some(&format!("{}", total)), None);
+    state.audit(
+        Some(&user),
+        "invoice.create",
+        Some(&number),
+        Some(&format!("{}", total)),
+        None,
+    );
     Ok(Json(json!({
         "id": inv_id,
         "number": number,
@@ -1020,7 +1084,9 @@ async fn payment_record(
     user.require(netcore_core::rbac::Permission::RecordPayments)?;
     state.require_feature(Feature::Billing)?;
     if body.idempotency_key.trim().len() < 8 {
-        return Err(ApiError::validation("idempotency_key must be at least 8 characters"));
+        return Err(ApiError::validation(
+            "idempotency_key must be at least 8 characters",
+        ));
     }
 
     // Idempotent replay: return the existing record, never a second credit.
@@ -1138,8 +1204,12 @@ async fn payment_record(
         paid_at: Utc::now(),
         result_code: "manual-confirmed".into(),
     };
-    let payment = intent.confirm(verification, Utc::now()).map_err(ApiError::from)?;
-    let remaining = inv.apply_payment(Money(body.amount_cents)).map_err(ApiError::from)?;
+    let payment = intent
+        .confirm(verification, Utc::now())
+        .map_err(ApiError::from)?;
+    let remaining = inv
+        .apply_payment(Money(body.amount_cents))
+        .map_err(ApiError::from)?;
     let fully_paid = remaining.is_zero();
 
     let receipt = format!(
@@ -1239,19 +1309,29 @@ async fn settle_subscription(
     };
 
     // Reload the subscription state and apply the renewal using domain rules.
-    let (state_str, start, end, pkg_id, down, up): (String, String, String, String, i64, i64) = state
-        .db
-        .with_conn(|c| {
-            c.query_row(
-                "SELECT s.state, s.current_period_start, s.current_period_end, s.package_id,
+    let (state_str, start, end, pkg_id, down, up): (String, String, String, String, i64, i64) =
+        state
+            .db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT s.state, s.current_period_start, s.current_period_end, s.package_id,
                         p.down_kbps, p.up_kbps
                  FROM subscriptions s JOIN internet_packages p ON p.id = s.package_id
                  WHERE s.id = ?1",
-                [&sub_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-        })
-        .map_err(ApiError::from)?;
+                    [&sub_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+            })
+            .map_err(ApiError::from)?;
 
     let state_enum = match state_str.as_str() {
         "active" => SubscriptionState::Active,
@@ -1282,7 +1362,9 @@ async fn settle_subscription(
                 "UPDATE subscriptions SET state = 'active', current_period_start = ?1,
                  current_period_end = ?2 WHERE id = ?3",
                 rusqlite::params![
-                    sub.current_period_start.to_string(), new_end.to_string(), sub_id
+                    sub.current_period_start.to_string(),
+                    new_end.to_string(),
+                    sub_id
                 ],
             )
         })
@@ -1434,7 +1516,13 @@ async fn expense_create(
             )
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "expense.create", Some(&id), Some(&body.description), None);
+    state.audit(
+        Some(&user),
+        "expense.create",
+        Some(&id),
+        Some(&body.description),
+        None,
+    );
     Ok(Json(json!({"id": id})))
 }
 
@@ -1462,7 +1550,12 @@ async fn report_summary(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(netcore_core::rbac::Permission::ViewReports)?;
     let n = Utc::now();
-    let day_start = n.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc().to_rfc3339();
+    let day_start = n
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .to_rfc3339();
     let month_start = NaiveDate::from_ymd_opt(n.year(), n.month(), 1)
         .unwrap()
         .and_hms_opt(0, 0, 0)
@@ -1540,9 +1633,12 @@ async fn report_collections(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(netcore_core::rbac::Permission::ViewReports)?;
     let from = q.from.unwrap_or_else(|| {
-        (Utc::now() - Duration::days(30)).format("%Y-%m-%d").to_string()
+        (Utc::now() - Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string()
     });
-    let to = q.to.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let to =
+        q.to.unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
     parse_date(&from)?;
     parse_date(&to)?;
     let from_ts = format!("{from}T00:00:00Z");
@@ -1777,7 +1873,9 @@ async fn sms_send(
     user.require(netcore_core::rbac::Permission::ManageSmsWallet)?;
     state.require_feature(Feature::Sms)?;
     if body.to.trim().len() < 7 || body.body.trim().is_empty() {
-        return Err(ApiError::validation("recipient and message body are required"));
+        return Err(ApiError::validation(
+            "recipient and message body are required",
+        ));
     }
     if body.body.len() > 480 {
         return Err(ApiError::validation("message too long"));
@@ -1794,7 +1892,10 @@ async fn sms_send(
         Some(&user),
         "sms.send_blocked",
         Some(&body.to),
-        Some("provider adapter not deployed"),
+        Some(&format!(
+            "provider adapter not deployed (requested kind: {})",
+            body.kind
+        )),
         None,
     );
     Err(ApiError::new(
@@ -1807,7 +1908,9 @@ async fn sms_send(
 // Keep DateTime import used by parse helpers in future-proofing.
 #[allow(dead_code)]
 fn _parse_dt(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
 }
 
 #[allow(unused_imports)]

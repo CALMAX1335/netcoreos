@@ -133,35 +133,18 @@ pub fn export_json(conn: &Connection) -> Result<Backup, BackupError> {
         let mut stmt = conn
             .prepare(&format!("SELECT * FROM {table}"))
             .map_err(|e| BackupError::Db(e.to_string()))?;
-        let columns: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
         let mut rows = Vec::new();
-        let mut query = stmt
-            .query([])
-            .map_err(|e| BackupError::Db(e.to_string()))?;
-        while let Some(row) = query
-            .next()
-            .map_err(|e| BackupError::Db(e.to_string()))?
-        {
+        let mut query = stmt.query([]).map_err(|e| BackupError::Db(e.to_string()))?;
+        while let Some(row) = query.next().map_err(|e| BackupError::Db(e.to_string()))? {
             let mut cells = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
-                let v = row
-                    .get_ref(i)
-                    .map_err(|e| BackupError::Db(e.to_string()))?;
+                let v = row.get_ref(i).map_err(|e| BackupError::Db(e.to_string()))?;
                 cells.push(sql_to_json(v));
             }
             rows.push(cells);
         }
-        tables.insert(
-            table.to_string(),
-            TableDump {
-                columns,
-                rows,
-            },
-        );
+        tables.insert(table.to_string(), TableDump { columns, rows });
     }
     Ok(Backup {
         format: FORMAT,
@@ -197,7 +180,10 @@ fn json_to_sql(v: &Value) -> Result<SqlValue, BackupError> {
         }
         Value::String(s) => SqlValue::Text(s.clone()),
         Value::Object(o) => {
-            let b64 = o.get("$b64").and_then(|v| v.as_str()).ok_or(BackupError::Malformed)?;
+            let b64 = o
+                .get("$b64")
+                .and_then(|v| v.as_str())
+                .ok_or(BackupError::Malformed)?;
             SqlValue::Blob(
                 base64::engine::general_purpose::STANDARD
                     .decode(b64)
@@ -241,10 +227,7 @@ pub fn restore(conn: &Connection, backup: &Backup) -> Result<(), BackupError> {
             if row.len() != dump.columns.len() {
                 return Err(BackupError::Malformed);
             }
-            let values = row
-                .iter()
-                .map(json_to_sql)
-                .collect::<Result<Vec<_>, _>>()?;
+            let values = row.iter().map(json_to_sql).collect::<Result<Vec<_>, _>>()?;
             tx.execute(&sql, rusqlite::params_from_iter(values))
                 .map_err(|e| BackupError::Db(e.to_string()))?;
         }
@@ -310,10 +293,11 @@ mod tests {
             )
         })
         .unwrap();
-        let backup = db.with_conn_t(|c| export_json(c)).unwrap();
+        let backup = db.with_conn_t(export_json).unwrap();
         assert!(backup.tables["customers"].rows.len() == 1);
 
-        db.with_conn(|c| c.execute("DELETE FROM customers", [])).unwrap();
+        db.with_conn(|c| c.execute("DELETE FROM customers", []))
+            .unwrap();
         db.with_conn_t(|c| restore(c, &backup)).unwrap();
         let name: String = db
             .with_conn(|c| c.query_row("SELECT full_name FROM customers", [], |r| r.get(0)))
@@ -332,12 +316,20 @@ mod tests {
             )
         })
         .unwrap();
-        let mut backup = db.with_conn_t(|c| export_json(c)).unwrap();
+        let mut backup = db.with_conn_t(export_json).unwrap();
         redact(&mut backup);
         assert!(!backup.tables.contains_key("sessions"));
         let users = &backup.tables["users"];
-        let hash_idx = users.columns.iter().position(|c| c == "password_hash").unwrap();
-        let mfa_idx = users.columns.iter().position(|c| c == "mfa_secret").unwrap();
+        let hash_idx = users
+            .columns
+            .iter()
+            .position(|c| c == "password_hash")
+            .unwrap();
+        let mfa_idx = users
+            .columns
+            .iter()
+            .position(|c| c == "mfa_secret")
+            .unwrap();
         assert_eq!(users.rows[0][hash_idx], Value::String("[redacted]".into()));
         assert_eq!(users.rows[0][mfa_idx], Value::String("[redacted]".into()));
     }
@@ -345,7 +337,7 @@ mod tests {
     #[test]
     fn restore_rejects_unknown_format() {
         let db = test_db();
-        let mut backup = db.with_conn_t(|c| export_json(c)).unwrap();
+        let mut backup = db.with_conn_t(export_json).unwrap();
         backup.format = 99;
         let err = db.with_conn_t(|c| restore(c, &backup)).unwrap_err();
         assert!(err.to_string().contains("unsupported backup format 99"));

@@ -36,7 +36,9 @@ async fn interfaces(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(Permission::ViewNetwork)?;
     let ifaces = state.system.interfaces().await.map_err(|e| e.to_api())?;
-    Ok(Json(json!({"interfaces": ifaces, "adapter": state.system.kind()})))
+    Ok(Json(
+        json!({"interfaces": ifaces, "adapter": state.system.kind()}),
+    ))
 }
 
 async fn interface_patch(
@@ -51,13 +53,7 @@ async fn interface_patch(
         .update_interface(&name, patch)
         .await
         .map_err(|e| e.to_api())?;
-    state.audit(
-        Some(&user),
-        "interface.update",
-        Some(&name),
-        None,
-        None,
-    );
+    state.audit(Some(&user), "interface.update", Some(&name), None, None);
     Ok(Json(json!({"ok": true, "interface": name})))
 }
 

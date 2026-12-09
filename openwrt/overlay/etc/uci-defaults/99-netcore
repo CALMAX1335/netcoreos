@@ -13,30 +13,19 @@ uci -q batch <<-EOF
 	commit system
 EOF
 
-# The web console is served by uhttpd over TLS. Replace the self-signed
-# certificate on first login; the console warns until it is replaced.
-uci -q batch <<-EOF
-	set uhttpd.main.redirect_https='1'
-	set uhttpd.main.listen_http='0.0.0.0:80'
-	set uhttpd.main.listen_https='0.0.0.0:443'
-	commit uhttpd
-EOF
-
-# Proxy the API and the event socket to the local agent.
-if ! uci -q show uhttpd.netcore >/dev/null 2>&1; then
-	uci -q batch <<-EOF
-		add uhttpd netcore
-		set uhttpd.netcore.listen_http='127.0.0.1:8081'
-		set uhttpd.netcore.home='/www/netcore'
-		commit uhttpd
-	EOF
-fi
+# The console is the only web administration surface. LuCI is not installed.
+# nginx serves /www/netcore and proxies /api to the agent on loopback.
+/etc/init.d/nginx enable
+/etc/init.d/nginx restart
 
 /etc/init.d/netcore enable
 /etc/init.d/netcore start
 
-# Do not leave the default WAN firewall open on first boot.
+# Do not leave the router reachable from the WAN on first boot. The console
+# is a LAN service until an operator deliberately changes that.
 uci -q set firewall.@defaults[0].input='REJECT' || true
+uci -q set firewall.@defaults[0].forward='REJECT' || true
 uci -q commit firewall || true
+/etc/init.d/firewall reload || true
 
 exit 0

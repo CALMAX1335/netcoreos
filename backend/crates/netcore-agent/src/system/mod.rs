@@ -146,15 +146,6 @@ pub struct NewVpnPeer {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct TrafficSample {
-    pub interface: String,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub rx_bps: u64,
-    pub tx_bps: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct DnsConfig {
     pub servers: Vec<String>,
     pub domain: Option<String>,

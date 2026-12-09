@@ -40,6 +40,10 @@ firmware/openwrt/bin/
 firmware/openwrt/dl/
 firmware/openwrt/tmp/
 
+# Artifacts baked into the OpenWrt overlay by the image workflow
+openwrt/overlay/usr/sbin/netcore-agent
+openwrt/overlay/www/netcore/
+
 # Editor / OS
 .vscode/
 .idea/

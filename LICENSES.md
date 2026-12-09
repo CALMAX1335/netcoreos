@@ -10,10 +10,15 @@ which licence applies to which part.
 | --- | --- | --- | --- |
 | Router OS, core stack, agent, API, CLI, web UI | `backend/`, `web/`, `openwrt/` | Apache-2.0 | Free, no key |
 | Community edition | whole product, unlicensed | Apache-2.0 | Free, no key, no expiry |
-| Professional modules | Hotspot, PPPoE, Radius, Billing, SMS, Bandwidth Advanced, Cloud Backup, Central Monitoring | Commercial EULA | Paid subscription |
-| Enterprise modules | Multi-Router, Central Subscribers, Advanced API, Audit Advanced, High Availability | Commercial EULA | Paid subscription |
-| NetCore Central (platform SaaS) | `backend/crates/netcore-central/` | Proprietary | Operated by the platform owner |
+| Professional and Enterprise module source | same crates | Apache-2.0 | Already in the tree |
+| Commercial entitlement (activation, support, updates) | issued by Central | Commercial EULA | Paid subscription |
+| NetCore Central | `backend/crates/netcore-central/` | Apache-2.0 | Operated by the platform owner |
 | Brand assets | `branding/` | All rights reserved | Trademark of NetCore OS |
+
+The source being Apache-2.0 and a module being commercially enabled are two
+different things. The licence grants the code; the signed entitlement grants
+the right to run paid modules and receive commercial support. No Apache-2.0
+right is withdrawn by the EULA.
 
 ## What "free" means here
 
@@ -29,9 +34,9 @@ Community edition is not a trial and not crippled:
   `true` for every core feature before reading the licence at all) and
   asserted in its unit tests.
 
-## Commercial module terms
+## Commercial entitlement terms
 
-Commercial modules are licensed per business, per edition, with a signed
+A commercial entitlement is licensed per business, per edition, with a signed
 Ed25519 licence issued by NetCore Central. The licence payload carries:
 
 - edition, enabled features, router limit, admin limit, issue and expiry

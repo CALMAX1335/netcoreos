@@ -54,13 +54,13 @@ pub struct Invoice {
 
 impl Invoice {
     pub fn total(&self) -> CoreResult<Money> {
-        self.lines.iter().try_fold(Money::ZERO, |acc, line| {
-            acc.add(line.total()?)
-        })
+        self.lines
+            .iter()
+            .try_fold(Money::ZERO, |acc, line| acc.checked_add(line.total()?))
     }
 
     pub fn balance(&self) -> CoreResult<Money> {
-        self.total()?.sub(self.amount_paid)
+        self.total()?.checked_sub(self.amount_paid)
     }
 
     pub fn issue(&mut self, today: NaiveDate) -> CoreResult<()> {
@@ -80,9 +80,7 @@ impl Invoice {
             ));
         }
         if self.due_date < today {
-            return Err(CoreError::Validation(
-                "due date precedes issue date".into(),
-            ));
+            return Err(CoreError::Validation("due date precedes issue date".into()));
         }
         self.issue_date = today;
         self.status = InvoiceStatus::Issued;
@@ -104,19 +102,22 @@ impl Invoice {
         }
         let balance = self.balance()?;
         if amount > balance {
-            return Err(CoreError::Overpayment(amount.sub(balance)?));
+            return Err(CoreError::Overpayment(amount.checked_sub(balance)?));
         }
-        self.amount_paid = self.amount_paid.add(amount)?;
+        self.amount_paid = self.amount_paid.checked_add(amount)?;
         self.status = if self.balance()?.is_zero() {
             InvoiceStatus::Paid
         } else {
             InvoiceStatus::PartiallyPaid
         };
-        Ok(self.balance()?)
+        self.balance()
     }
 
     pub fn mark_overdue(&mut self, today: NaiveDate) {
-        if self.status.accepts_payment() && today > self.due_date && !self.balance().unwrap_or(Money::ZERO).is_zero() {
+        if self.status.accepts_payment()
+            && today > self.due_date
+            && !self.balance().unwrap_or(Money::ZERO).is_zero()
+        {
             self.status = InvoiceStatus::Overdue;
         }
     }

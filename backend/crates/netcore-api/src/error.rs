@@ -5,6 +5,8 @@ use serde_json::json;
 
 use netcore_core::error::CoreError;
 
+use crate::db::DbError;
+
 /// Uniform error envelope: `{"error":{"code":"...","message":"..."}}`.
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -76,6 +78,31 @@ impl IntoResponse for ApiError {
             "error": {"code": self.code, "message": self.message}
         });
         (self.status, Json(body)).into_response()
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}: {}",
+            self.status.as_u16(),
+            self.code,
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<DbError> for ApiError {
+    fn from(e: DbError) -> Self {
+        match e {
+            DbError::Sqlite(inner) => ApiError::from(inner),
+            DbError::Locked => ApiError::service_unavailable("database is busy; retry"),
+            DbError::Migration(msg) => ApiError::internal(format!("migration: {msg}")),
+            DbError::Other(msg) => ApiError::internal(msg),
+        }
     }
 }
 

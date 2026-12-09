@@ -1,10 +1,11 @@
 -- NetCore Central — platform schema.
--- The deployed target is PostgreSQL (see 0001_init.postgres.sql). This SQLite
--- form is the executable schema used by the development build and tests; the
--- SQL is intentionally kept close to the Postgres shape.
+-- The deployed target is PostgreSQL (see 0001_init.postgres.sql, which also
+-- carries the row-level security policies). That file is not yet wired: the
+-- netcore-central 1.0.0 binary speaks SQLite only, and this SQLite form is the
+-- schema it applies and tests against.
 -- Every business-scoped table carries business_id and every query in the
 -- platform layer filters on it. Cross-tenant access tests live in
--- backend/crates/netcore-central/tests.
+-- backend/crates/netcore-central/src/state.rs.
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,

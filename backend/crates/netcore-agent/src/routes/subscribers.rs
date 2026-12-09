@@ -18,8 +18,14 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         // Hotspot management
         .route("/hotspot/users", get(hs_users).post(hs_user_create))
-        .route("/hotspot/users/:id", patch(hs_user_update).delete(hs_user_delete))
-        .route("/hotspot/vouchers", get(vouchers_list).post(vouchers_generate))
+        .route(
+            "/hotspot/users/:id",
+            patch(hs_user_update).delete(hs_user_delete),
+        )
+        .route(
+            "/hotspot/vouchers",
+            get(vouchers_list).post(vouchers_generate),
+        )
         .route("/hotspot/vouchers/print", get(vouchers_print))
         .route("/hotspot/sessions", get(hs_sessions))
         .route("/hotspot/sessions/:id", delete(hs_disconnect))
@@ -106,8 +112,16 @@ async fn hs_user_create(
             )
         })
         .map_err(ApiError::from)?;
-    state.audit(Some(&user), "hotspot.user_create", Some(&body.username), None, None);
-    Ok(Json(json!({"id": id, "username": body.username, "expires_at": expires})))
+    state.audit(
+        Some(&user),
+        "hotspot.user_create",
+        Some(&body.username),
+        None,
+        None,
+    );
+    Ok(Json(
+        json!({"id": id, "username": body.username, "expires_at": expires}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -391,7 +405,11 @@ async fn vouchers_print(
         out.push_str("--------------------------------\n");
         out.push_str("        NETCORE OS HOTSPOT\n");
         out.push_str(&format!("Package : {name} ({days} days)\n"));
-        out.push_str(&format!("Price   : KES {}.{:02}\n", price / 100, price % 100));
+        out.push_str(&format!(
+            "Price   : KES {}.{:02}\n",
+            price / 100,
+            price % 100
+        ));
         out.push_str(&format!("Code    : {code}\n"));
         if let Some(u) = until {
             out.push_str(&format!("Valid   : {u}\n"));
@@ -480,7 +498,9 @@ async fn hs_disconnect(
 // Public portal
 // ---------------------------------------------------------------------------
 
-async fn portal_branding(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn portal_branding(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let settings = state
         .db
         .with_conn(|c| {
@@ -525,7 +545,10 @@ async fn portal_login(
             format!("retry in {remaining}s"),
         ));
     }
-    let row: Option<(String, String, String, Option<String>, i64, Option<i64>)> = state
+    /// Columns read for a portal sign-in: hotspot user plus its package cap.
+    type PortalUserRow = (String, String, String, Option<String>, i64, Option<i64>);
+
+    let row: Option<PortalUserRow> = state
         .db
         .with_conn(|c| {
             c.query_row(
@@ -554,7 +577,9 @@ async fn portal_login(
     if let Some(exp) = &expires_at {
         if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
             if dt.with_timezone(&Utc) < Utc::now() {
-                return Err(ApiError::forbidden("package has expired; renew to continue"));
+                return Err(ApiError::forbidden(
+                    "package has expired; renew to continue",
+                ));
             }
         }
     }
@@ -622,9 +647,7 @@ async fn portal_voucher(
     let hash = hash_password(&password)?;
     let user_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
-    let expires = now_expiry(
-        &load_package(&state, &package_id)?.period_days,
-    );
+    let expires = now_expiry(&load_package(&state, &package_id)?.period_days);
     state
         .db
         .with_conn(|c| {
@@ -769,8 +792,14 @@ async fn pppoe_create(
                 rusqlite::params![id, state.tenant, body.customer_id, body.username, hash, body.package_id, body.static_ip, now],
             )
         })
-        .map_err(|e| ApiError::from(e))?;
-    state.audit(Some(&user), "pppoe.user_create", Some(&body.username), None, None);
+        .map_err(ApiError::from)?;
+    state.audit(
+        Some(&user),
+        "pppoe.user_create",
+        Some(&body.username),
+        None,
+        None,
+    );
     Ok(Json(json!({"id": id, "username": body.username})))
 }
 

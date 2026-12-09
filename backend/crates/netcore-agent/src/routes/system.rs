@@ -1,5 +1,5 @@
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use base64::Engine;
 use chrono::Utc;
@@ -58,8 +58,7 @@ async fn status(
     let counts = state
         .db
         .with_conn(|c| {
-            let customers: i64 =
-                c.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))?;
+            let customers: i64 = c.query_row("SELECT COUNT(*) FROM customers", [], |r| r.get(0))?;
             let active_subs: i64 = c.query_row(
                 "SELECT COUNT(*) FROM subscriptions WHERE state IN ('active','grace')",
                 [],
@@ -87,7 +86,13 @@ async fn status(
                 [],
                 |r| r.get(0),
             )?;
-            Ok((customers, active_subs, hotspot_open, pppoe_open, outstanding))
+            Ok((
+                customers,
+                active_subs,
+                hotspot_open,
+                pppoe_open,
+                outstanding,
+            ))
         })
         .map_err(ApiError::from)?;
 
@@ -173,7 +178,9 @@ async fn logs(
         .logs(q.lines.unwrap_or(200).clamp(1, 1000))
         .await
         .map_err(|e| e.to_api())?;
-    Ok(Json(json!({"lines": lines, "adapter": state.system.kind()})))
+    Ok(Json(
+        json!({"lines": lines, "adapter": state.system.kind()}),
+    ))
 }
 
 async fn settings_list(
@@ -320,19 +327,22 @@ async fn users_create(
     Json(body): Json<NewUser>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(Permission::ManageUsers)?;
-    let role = role_from_str(&body.role)
-        .ok_or_else(|| ApiError::validation("unknown role"))?;
+    let role = role_from_str(&body.role).ok_or_else(|| ApiError::validation("unknown role"))?;
     if role.scope() == netcore_core::rbac::Scope::Platform {
         return Err(ApiError::forbidden(
             "platform roles cannot be created on a router",
         ));
     }
     let username = body.username.trim().to_string();
-    if !username.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    if !username
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
         || username.len() < 3
         || username.len() > 32
     {
-        return Err(ApiError::validation("username must be 3-32 safe characters"));
+        return Err(ApiError::validation(
+            "username must be 3-32 safe characters",
+        ));
     }
     let hash = hash_password(&body.password)?;
     let id = uuid::Uuid::new_v4().to_string();
@@ -360,7 +370,9 @@ async fn users_create(
         Some(role_to_str(role)),
         None,
     );
-    Ok(Json(json!({"id": id, "username": username, "role": role_to_str(role)})))
+    Ok(Json(
+        json!({"id": id, "username": username, "role": role_to_str(role)}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -378,7 +390,9 @@ async fn users_update(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(Permission::ManageUsers)?;
     if id == user.user_id && body.active == Some(false) {
-        return Err(ApiError::validation("you cannot deactivate your own account"));
+        return Err(ApiError::validation(
+            "you cannot deactivate your own account",
+        ));
     }
     if let Some(role_str) = &body.role {
         let role = role_from_str(role_str).ok_or_else(|| ApiError::validation("unknown role"))?;
@@ -453,10 +467,7 @@ async fn users_delete(
     state
         .db
         .with_conn(|c| {
-            c.execute(
-                "UPDATE users SET active = 0 WHERE id = ?1",
-                [&id],
-            )?;
+            c.execute("UPDATE users SET active = 0 WHERE id = ?1", [&id])?;
             c.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?1", [&id])
         })
         .map_err(ApiError::from)?;
@@ -481,11 +492,9 @@ fn is_owner(state: &AppState, id: &str) -> Result<bool, ApiError> {
     state
         .db
         .with_conn(|c| {
-            c.query_row(
-                "SELECT role FROM users WHERE id = ?1",
-                [id],
-                |r| r.get::<_, String>(0),
-            )
+            c.query_row("SELECT role FROM users WHERE id = ?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
             .map(|r| r == "business_owner")
         })
         .map_err(ApiError::from)
@@ -526,10 +535,7 @@ async fn update_history(
     })))
 }
 
-async fn update_check(
-    State(state): State<AppState>,
-    user: AuthUser,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn update_check(user: AuthUser) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(Permission::ManageUpdates)?;
     match std::env::var("NETCORE_UPDATE_URL") {
         Ok(url) if !url.trim().is_empty() => {
@@ -568,30 +574,28 @@ async fn backup_export(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user.require(Perm::ManageBackups)?;
     if req.passphrase.len() < 12 || req.passphrase.len() > 256 {
-        return Err(ApiError::validation(
-            "passphrase must be 12-256 characters",
-        ));
+        return Err(ApiError::validation("passphrase must be 12-256 characters"));
     }
     let mut backup = state
         .db
-        .with_conn_t(|c| backup::export_json(c))
+        .with_conn_t(backup::export_json)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if !req.include_secrets {
         backup::redact(&mut backup);
     }
-    let json_bytes = serde_json::to_vec(&backup)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let json_bytes = serde_json::to_vec(&backup).map_err(|e| ApiError::internal(e.to_string()))?;
     let blob = backup::encrypt(&json_bytes, &req.passphrase)
         .map_err(|e| ApiError::validation(e.to_string()))?;
-    let filename = format!(
-        "netcore-backup-{}.ncbk",
-        Utc::now().format("%Y%m%d-%H%M%S")
-    );
+    let filename = format!("netcore-backup-{}.ncbk", Utc::now().format("%Y%m%d-%H%M%S"));
     state.audit(
         Some(&user),
         "backup.export",
         Some(&filename),
-        if req.include_secrets { Some("encrypted, includes secrets") } else { Some("encrypted, redacted") },
+        if req.include_secrets {
+            Some("encrypted, includes secrets")
+        } else {
+            Some("encrypted, redacted")
+        },
         None,
     );
     Ok(Json(json!({
@@ -625,8 +629,8 @@ async fn backup_restore(
     let blob = base64::engine::general_purpose::STANDARD
         .decode(req.blob.trim())
         .map_err(|_| ApiError::validation("blob is not valid base64"))?;
-    let plain = backup::decrypt(&blob, &req.passphrase)
-        .map_err(|e| ApiError::validation(e.to_string()))?;
+    let plain =
+        backup::decrypt(&blob, &req.passphrase).map_err(|e| ApiError::validation(e.to_string()))?;
     let parsed: backup::Backup = serde_json::from_slice(&plain)
         .map_err(|_| ApiError::validation("backup payload is not valid JSON"))?;
     state

@@ -31,14 +31,14 @@ impl Money {
         self.0 < 0
     }
 
-    pub fn add(self, other: Money) -> Result<Money, CoreError> {
+    pub fn checked_add(self, other: Money) -> Result<Money, CoreError> {
         self.0
             .checked_add(other.0)
             .map(Money)
             .ok_or(CoreError::AmountOverflow)
     }
 
-    pub fn sub(self, other: Money) -> Result<Money, CoreError> {
+    pub fn checked_sub(self, other: Money) -> Result<Money, CoreError> {
         self.0
             .checked_sub(other.0)
             .map(Money)
@@ -83,8 +83,8 @@ mod tests {
 
     #[test]
     fn overflow_is_an_error_not_a_wrap() {
-        assert!(Money(i64::MAX).add(Money(1)).is_err());
-        assert!(Money(i64::MIN).sub(Money(1)).is_err());
+        assert!(Money(i64::MAX).checked_add(Money(1)).is_err());
+        assert!(Money(i64::MIN).checked_sub(Money(1)).is_err());
     }
 
     #[test]

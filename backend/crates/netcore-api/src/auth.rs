@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::Argon2;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -52,6 +54,7 @@ pub struct TokenClaims {
     pub exp: i64,
 }
 
+#[derive(Clone)]
 pub struct TokenIssuer {
     secret: Vec<u8>,
     ttl_secs: i64,
@@ -168,7 +171,8 @@ pub fn authenticate(
     store: &dyn AuthStore,
     now: DateTime<Utc>,
 ) -> Result<AuthUser, ApiError> {
-    let token = bearer_token(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
+    let token =
+        bearer_token(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
     let claims = store.issuer().verify(&token, now)?;
     let db = store.db();
     let conn = db.lock().map_err(|_| ApiError::internal("database lock"))?;
@@ -297,7 +301,8 @@ impl LoginLimiter {
             }
         }
         map.retain(|_, a| {
-            a.locked_until.map(|u| u > now).unwrap_or(true) && now.duration_since(a.first_failure) < self.window
+            a.locked_until.map(|u| u > now).unwrap_or(true)
+                && now.duration_since(a.first_failure) < self.window
         });
         Ok(())
     }
@@ -328,7 +333,9 @@ impl LoginLimiter {
 /// Password change validation shared by both services.
 pub fn validate_password_strength(pw: &str) -> Result<(), ApiError> {
     if pw.len() < 10 {
-        return Err(ApiError::validation("password must be at least 10 characters"));
+        return Err(ApiError::validation(
+            "password must be at least 10 characters",
+        ));
     }
     let has_upper = pw.chars().any(|c| c.is_uppercase());
     let has_lower = pw.chars().any(|c| c.is_lowercase());
@@ -385,7 +392,13 @@ mod tests {
     #[test]
     fn token_round_trip() {
         let i = issuer();
-        let (token, claims) = i.issue("u1", "admin", netcore_core::rbac::Role::BusinessOwner, "t1", now());
+        let (token, claims) = i.issue(
+            "u1",
+            "admin",
+            netcore_core::rbac::Role::BusinessOwner,
+            "t1",
+            now(),
+        );
         let parsed = i.verify(&token, now()).unwrap();
         assert_eq!(parsed.sub, "u1");
         assert_eq!(parsed.sid, claims.sid);
@@ -395,7 +408,13 @@ mod tests {
     #[test]
     fn tampered_token_is_rejected() {
         let i = issuer();
-        let (token, _) = i.issue("u1", "admin", netcore_core::rbac::Role::ReadOnly, "t1", now());
+        let (token, _) = i.issue(
+            "u1",
+            "admin",
+            netcore_core::rbac::Role::ReadOnly,
+            "t1",
+            now(),
+        );
         let mut parts: Vec<&str> = token.split('.').collect();
         parts[1] = "eyJzdWIiOiJoYWNrZXIifQ";
         let tampered = parts.join(".");
@@ -406,7 +425,13 @@ mod tests {
     fn expired_token_is_rejected() {
         let i = issuer();
         let past = now() - chrono::Duration::hours(2);
-        let (token, _) = i.issue("u1", "admin", netcore_core::rbac::Role::ReadOnly, "t1", past);
+        let (token, _) = i.issue(
+            "u1",
+            "admin",
+            netcore_core::rbac::Role::ReadOnly,
+            "t1",
+            past,
+        );
         assert!(i.verify(&token, now()).is_err());
     }
 

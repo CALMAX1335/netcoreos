@@ -1,0 +1,180 @@
+# Installing and running NetCore OS
+
+This guide covers the parts that run on this machine today, and the image
+build that needs a Linux host. Nothing here claims a boot test that has not
+happened; see `DEVELOPMENT-STATUS.md`.
+
+## 1. Prerequisites
+
+| Tool | Version used here | Notes |
+| --- | --- | --- |
+| Rust | 1.100.1, `x86_64-pc-windows-gnu` | `rustup` default host on this machine |
+| MinGW-w64 | 16.2.0 (WinLibs, UCRT, posix, SEH) | Provides `gcc`, `dlltool`, `ar` for `rusqlite`'s bundled SQLite. On Windows set its `bin` directory first on `PATH`. |
+| Node.js | v26.14.0 | `npm` ships with it. `npm.ps1` may be blocked by the execution policy; use `npm.cmd`. |
+| Linux host | Ubuntu 24.04 | Required for the OpenWrt ImageBuilder. Not emulated here. |
+
+On Windows:
+
+```powershell
+$env:PATH = "C:\Users\<you>\.netcore-toolchain\mingw\mingw64\bin;$env:USERPROFILE\.cargo\bin;" + $env:PATH
+$env:CARGO_TARGET_DIR = "D:\netcore-target"   # optional, keeps C: free
+```
+
+The GNU host toolchain is deliberate. A GNU-built `netcore-agent.exe` links
+against the MinGW runtime, not the MSVC runtime.
+
+## 2. Build the Rust workspace
+
+```bash
+cd backend
+cargo test --workspace
+cargo build --release
+```
+
+Binaries land in `target/release/` (or `%CARGO_TARGET_DIR%\release`):
+`netcore-agent`, `netcore-central`, `netcore`.
+
+## 3. Run the router agent locally (mock adapter)
+
+The mock adapter is what makes development possible without a router. It
+changes no kernel state; reads and writes are simulated and labelled as such.
+
+```bash
+export NETCORE_DEV=1                 # ephemeral token secret; never for production
+export NETCORE_BIND=127.0.0.1:8080
+export NETCORE_DATA_DIR=./devdata
+export NETCORE_DB=./devdata/netcore.db
+export NETCORE_TENANT=local
+./target/release/netcore-agent
+```
+
+On first start it creates the schema and, if no user exists, prints the
+generated `admin` password once. To choose it yourself, set
+`NETCORE_ADMIN_PASSWORD` before the first start. The password is hashed with
+Argon2id; it is never written in clear text.
+
+To check the whole HTTP surface end to end, run the smoke test. It starts a
+throwaway agent on port 18080, logs in, reads the session, interfaces, system
+status and customers, and asserts that an anonymous request is rejected:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-agent.ps1 `
+  -AgentExe .\target\debug\netcore-agent.exe
+```
+
+`-ExecutionPolicy Bypass` is process-scoped. The default policy on this host
+blocks `.ps1` files outright, which is why the script must be launched this
+way; it changes no machine setting.
+
+The Linux adapter is selected on a Linux target. It reads interfaces,
+routes and neighbours through `ip`, and network configuration through UCI.
+It is compiled but cannot be exercised on this Windows host.
+
+### Licence verification
+
+The agent verifies a commercial licence offline with an Ed25519 public key:
+
+```bash
+export NETCORE_LICENSE_PUBKEY=<64 hex chars>
+export NETCORE_LICENSE_FILE=/etc/netcore/licence.json
+```
+
+With neither set the agent runs as Community: every core router function is
+available and paid modules are refused. That is the intended default.
+
+## 4. Run NetCore Central
+
+Central is the platform operator's service. It has its own database and its
+own payment/SMS configuration; it never reuses a router's credentials.
+
+```bash
+export NETCORE_BIND=127.0.0.1:9090
+export NETCORE_DATA_DIR=./central-data
+export NETCORE_TOKEN_SECRET="$(openssl rand -hex 32)"
+export NETCORE_LICENSE_SIGNING_KEY="$(openssl rand -hex 32)"   # Ed25519 seed
+./target/release/netcore-central
+```
+
+`NETCORE_LICENSE_SIGNING_KEY` is the private Ed25519 seed. Without it Central
+starts but refuses to issue licences — it will not invent a signature. Back
+the key up; every router trusts its public half.
+
+On first start Central creates an `owner` account. Set
+`NETCORE_CENTRAL_ADMIN_PASSWORD` to choose the password, or read the generated
+one from the console. Change it after signing in.
+
+The development build applies the SQLite schema. The PostgreSQL schema is not
+written yet; do not run this against Postgres and call it supported.
+
+## 5. Run the console
+
+```bash
+cd web
+npm ci
+npm run dev      # Vite dev server, proxies /api to 127.0.0.1:8080
+npm run build    # typecheck plus production bundle in web/dist
+```
+
+Serve `web/dist` from the router's web server. The console talks to the agent
+through `/api/v1`; the WebSocket at `/events` carries telemetry.
+
+## 6. CLI
+
+```bash
+./target/release/netcore --url http://127.0.0.1:8080 login --username admin
+./target/release/netcore status
+./target/release/netcore customers
+./target/release/netcore invoices
+./target/release/netcore license
+./target/release/netcore backup --out router.ncbk
+```
+
+The session token is stored in the user's config directory, not a password.
+`backup` asks for a passphrase of at least 12 characters and writes an
+XChaCha20-Poly1305 encrypted file.
+
+## 7. Build a bootable image (Linux only)
+
+The ImageBuilder script refuses to run on Windows. On a Linux host:
+
+```bash
+export OPENWRT_VERSION=24.10.0
+export OPENWRT_TARGET=x86/64
+export OPENWRT_PROFILE=generic
+export OPENWRT_SHA256=<checksum from downloads.openwrt.org>
+# Provide the agent package: either a feed URL or build it with the SDK.
+export NETCORE_IPK=/path/to/packages
+./openwrt/imagebuilder/build.sh
+```
+
+Artefacts are written to `dist/netcore-os-<version>-<profile>/`. The script
+does not boot them. Boot verification must be recorded in
+`DEVELOPMENT-STATUS.md` before any file is described as bootable.
+
+The CI workflow `.github/workflows/image.yml` runs the same script on an
+Ubuntu runner and checks that each `.img.gz` is really gzip. It still does not
+boot the image.
+
+## 8. First boot on hardware
+
+1. Write the `.img` to the target disk (not to the USB stick you are booting
+   from).
+2. Boot in UEFI or BIOS mode. The default WAN firewall is closed on first
+   boot by `/etc/uci-defaults/99-netcore`.
+3. The agent listens on loopback only. Reach the console through the LAN
+   address printed on the console, never from the WAN.
+4. The console is served by nginx over plain HTTP on port 80, LAN-only. Put a
+   certificate and a TLS server block in `/etc/nginx/nginx.conf` before any
+   wider exposure; the login token is a bearer token.
+5. The first-boot administrator password is printed once on the serial
+   console. There is no recovery account and no default password.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `dlltool.exe: program not found` | MinGW `bin` is not on `PATH` | prepend the WinLibs `mingw64\bin` directory |
+| `npm.ps1 cannot be loaded` | PowerShell execution policy | call `npm.cmd`, or use `cmd /c npm ci` |
+| Agent exits with `NETCORE_TOKEN_SECRET is required` | production mode without a secret | set a 32-byte secret, or `NETCORE_DEV=1` for local work only |
+| Central returns 503 on licence issue | no signing key configured | set `NETCORE_LICENSE_SIGNING_KEY` and restart |
+| Console shows `feed offline` | WebSocket blocked or agent not running | check the agent log and the nginx upgrade headers |

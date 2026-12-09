@@ -2,6 +2,10 @@ name: image
 
 # Builds a bootable OpenWrt image with the NetCore overlay.
 # Manual trigger only: images are release artefacts, not a per-commit product.
+#
+# The agent is cross-compiled as a static musl binary and baked into the
+# overlay. No package feed is required. The resulting image is structurally
+# verified but is NOT booted here; boot results belong in DEVELOPMENT-STATUS.md.
 
 on:
   workflow_dispatch:
@@ -11,7 +15,7 @@ on:
         required: true
         default: "24.10.0"
       target:
-        description: ImageBuilder target
+        description: ImageBuilder target (x86/64 only for now)
         required: true
         default: x86/64
       profile:
@@ -22,24 +26,39 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build agent package
+      - name: Validate target
+        run: |
+          if [ "${{ inputs.target }}" != "x86/64" ]; then
+            echo "Only x86/64 is wired for cross-compilation in this workflow." >&2
+            exit 1
+          fi
+
+      - name: Build static agent
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential pkg-config
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-          . "$HOME/.cargo/env"
+          sudo apt-get install -y -qq build-essential pkg-config musl-tools file
+          rustup target add x86_64-unknown-linux-musl
           cd backend
-          cargo build --release -p netcore-agent
+          cargo build --release -p netcore-agent --target x86_64-unknown-linux-musl
+          mkdir -p ../openwrt/overlay/usr/sbin
+          cp target/x86_64-unknown-linux-musl/release/netcore-agent \
+             ../openwrt/overlay/usr/sbin/netcore-agent
+          file ../openwrt/overlay/usr/sbin/netcore-agent
 
       - name: Build web console
         run: |
           cd web
           npm ci
           npm run build
+
+      - name: Install console into the overlay
+        run: |
+          mkdir -p openwrt/overlay/www/netcore
+          cp -R web/dist/. openwrt/overlay/www/netcore/
 
       - name: Build image
         env:
@@ -55,7 +74,6 @@ jobs:
         run: |
           set -e
           ls -lh dist/
-          # A gzip-compressed disk image must actually be gzip.
           for f in dist/netcore-os-*/*.img.gz; do gzip -t "$f"; done
           echo "checked $(ls dist/netcore-os-*/*.img.gz | wc -l) image(s)"
 
@@ -65,7 +83,9 @@ jobs:
           path: dist/
           retention-days: 30
 
-      - name: Release notes
+      - name: Build notes
         run: |
-          echo "Built but not booted on CI hardware." >> dist/BUILD-NOTES.txt
-          echo "Boot verification must be recorded in DEVELOPMENT-STATUS.md." >> dist/BUILD-NOTES.txt
+          {
+            echo "Built but not booted on CI hardware."
+            echo "Boot verification must be recorded in DEVELOPMENT-STATUS.md."
+          } >> dist/BUILD-NOTES.txt

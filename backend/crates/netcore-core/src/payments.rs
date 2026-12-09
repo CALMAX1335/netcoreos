@@ -150,9 +150,7 @@ impl PaymentIntent {
                 "verified transaction has no reference".into(),
             ));
         }
-        if self.method.requires_gateway_verification()
-            && verification.gateway == "manual"
-        {
+        if self.method.requires_gateway_verification() && verification.gateway == "manual" {
             return Err(CoreError::Validation(
                 "electronic payment cannot be confirmed manually".into(),
             ));
@@ -211,8 +209,11 @@ impl PaymentLedger {
     }
 
     pub fn is_known_reference(&self, tenant: &str, gateway: &str, reference: &str) -> bool {
-        self.refs
-            .contains(&(tenant.to_string(), gateway.to_string(), reference.to_string()))
+        self.refs.contains(&(
+            tenant.to_string(),
+            gateway.to_string(),
+            reference.to_string(),
+        ))
     }
 }
 
@@ -277,7 +278,9 @@ mod tests {
     #[test]
     fn browser_only_success_is_rejected() {
         let mut i = intent();
-        let err = i.confirm(verification(Money(250_000), false, "mpesa"), now()).unwrap_err();
+        let err = i
+            .confirm(verification(Money(250_000), false, "mpesa"), now())
+            .unwrap_err();
         assert!(matches!(err, CoreError::Validation(_)));
         assert_eq!(i.status, PaymentStatus::Pending);
     }
@@ -303,16 +306,22 @@ mod tests {
     #[test]
     fn verified_payment_confirms_exactly_once() {
         let mut i = intent();
-        let p = i.confirm(verification(Money(250_000), true, "mpesa"), now()).unwrap();
+        let p = i
+            .confirm(verification(Money(250_000), true, "mpesa"), now())
+            .unwrap();
         assert_eq!(p.status, PaymentStatus::Confirmed);
-        assert!(i.confirm(verification(Money(250_000), true, "mpesa"), now()).is_err());
+        assert!(i
+            .confirm(verification(Money(250_000), true, "mpesa"), now())
+            .is_err());
     }
 
     #[test]
     fn duplicate_gateway_reference_is_blocked_per_tenant() {
         let mut ledger = PaymentLedger::new();
         let mut a = intent();
-        let pa = a.confirm(verification(Money(250_000), true, "mpesa"), now()).unwrap();
+        let pa = a
+            .confirm(verification(Money(250_000), true, "mpesa"), now())
+            .unwrap();
         ledger.record(&pa, "mpesa").unwrap();
         assert!(ledger.record(&pa, "mpesa").is_err());
         // Same reference in a different tenant is a different ledger entry.
@@ -330,7 +339,9 @@ mod tests {
     #[test]
     fn refund_cannot_exceed_original() {
         let mut i = intent();
-        let p = i.confirm(verification(Money(250_000), true, "mpesa"), now()).unwrap();
+        let p = i
+            .confirm(verification(Money(250_000), true, "mpesa"), now())
+            .unwrap();
         assert!(validate_refund(&p, Money(250_001)).is_err());
         assert!(validate_refund(&p, Money(250_000)).is_ok());
     }

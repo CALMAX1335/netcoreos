@@ -84,7 +84,10 @@ impl AppState {
 
     /// Commercial features are gated; core network features never are.
     pub fn require_feature(&self, feature: Feature) -> Result<(), ApiError> {
-        let ent = self.license.read().map_err(|_| ApiError::internal("license lock"))?;
+        let ent = self
+            .license
+            .read()
+            .map_err(|_| ApiError::internal("license lock"))?;
         if ent.has(feature) {
             Ok(())
         } else {
@@ -100,10 +103,7 @@ impl AppState {
     }
 
     pub fn has_feature(&self, feature: Feature) -> bool {
-        self.license
-            .read()
-            .map(|l| l.has(feature))
-            .unwrap_or(false)
+        self.license.read().map(|l| l.has(feature)).unwrap_or(false)
     }
 
     pub fn uptime_secs(&self) -> u64 {

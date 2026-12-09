@@ -7,8 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use netcore_api::auth::{
-    client_ip, hash_password, hash_token, role_from_str, role_to_str, verify_password,
-    AuthUser,
+    client_ip, hash_password, hash_token, role_from_str, role_to_str, verify_password, AuthUser,
 };
 use netcore_api::ApiError;
 
@@ -63,7 +62,13 @@ async fn login(
 
     let Some((id, stored_hash, role_str, active)) = row else {
         state.limiter.failure(&ip);
-        state.audit(None, "auth.login_failed", Some(&req.username), Some(&ip), Some(&ip));
+        state.audit(
+            None,
+            "auth.login_failed",
+            Some(&req.username),
+            Some(&ip),
+            Some(&ip),
+        );
         return Err(ApiError::unauthorized("invalid credentials"));
     };
     if active != 1 || !verify_password(&req.password, &stored_hash) {
@@ -130,18 +135,27 @@ async fn login(
     })))
 }
 
-async fn logout(State(state): State<AppState>, user: AuthUser) -> Result<Json<serde_json::Value>, ApiError> {
+async fn logout(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<serde_json::Value>, ApiError> {
     state
         .db
         .with_conn(|c| {
-            c.execute("UPDATE sessions SET revoked = 1 WHERE id = ?1", [&user.session_id])
+            c.execute(
+                "UPDATE sessions SET revoked = 1 WHERE id = ?1",
+                [&user.session_id],
+            )
         })
         .map_err(ApiError::from)?;
     state.audit(Some(&user), "auth.logout", None, None, None);
     Ok(Json(json!({"ok": true})))
 }
 
-async fn me(State(state): State<AppState>, user: AuthUser) -> Result<Json<serde_json::Value>, ApiError> {
+async fn me(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let ent = state
         .license
         .read()

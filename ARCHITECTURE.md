@@ -2,80 +2,78 @@
 
 > YOUR NETWORK. OUR FOCUS.
 
-This document describes the shape of the system as built, not as imagined.
-Anything marked **(not yet built)** or **(blocked)** is tracked in
-`DEVELOPMENT-STATUS.md` with the reason and the next action.
+This document describes the shape of the system as it exists in this tree.
+Anything not built is named as such; `DEVELOPMENT-STATUS.md` is the ledger.
 
----
+## 1. Products
 
-## 1. Five products, one contract
+| Product | Code | State |
+|---|---|---|
+| NetCore OS Router | `backend/crates/netcore-agent`, `openwrt/` | source complete, builds and passes tests on Windows; the musl cross-build is wired in CI but has not run here; not booted on hardware |
+| NetCore Console | `web/` | source complete; Vite build |
+| NetCore Central | `backend/crates/netcore-central` | source complete; SQLite schema, not deployed |
+| NetCore CLI | `backend/crates/netcore-cli` | source complete |
+| NetCore OS Manager (Windows) | — | not written; installer build blocked on this host |
 
-| Product | Code | Ships as | Runtime |
-|---|---|---|---|
-| NetCore OS Router | `backend/`, `firmware/`, `router-services/` | x86-64 image | OpenWrt 24.10.x + Rust |
-| NetCore Web | `web-dashboard/` | static bundle in the image | React 18 + Vite |
-| NetCore OS Manager | `windows-manager/` | `NetCore-OS-Manager-Setup.exe` | Tauri 2 + React |
-| NetCore Central | `netcore-central/`, `backend/crates/netcore-central` | SaaS deployment | Rust + PostgreSQL |
-| NetCore ISP Billing | `backend/crates/netcore-agent`, `isp-billing/` | part of the router + Central | Rust + SQLite/PostgreSQL |
+The shared contract is two things:
 
-The shared contract is three things:
+1. **`netcore-core`** — money, billing lifecycle, invoices, payments,
+   licences, RBAC. Both services depend on it, so the router and Central
+   cannot disagree about what "paid" or "expired" means.
+2. **Signed licences** — Ed25519 claims, verified offline by the router.
 
-1. **`netcore-core`** — domain types and rules (money, billing lifecycle,
-   invoices, payments, licences, RBAC). Both binaries depend on it, so the
-   router and Central cannot disagree about what "expired" or "paid" means.
-2. **OpenAPI 3.1** — `documentation/api/openapi.yaml`, the only description
-   of the HTTP surface.
-3. **Signed licences** — Ed25519 claims, verified offline.
+The HTTP surface is documented in `docs/API.md`. It is prose, not an
+OpenAPI file; no OpenAPI document exists yet.
 
 ## 2. Router data flow
 
 ```text
-browser / Windows Manager
-        │ HTTPS (443)  REST + WebSocket
-        ▼
-┌──────────────────────────────────────────────┐
-│ netcore-agent (Rust, axum)                   │
-│  auth · RBAC · audit · rate limit            │
-│  billing engine (SQLite, WAL)                │
-│  licence verifier (Ed25519 public key only)  │
-└───────┬───────────────┬──────────────────────┘
-        │ SystemAdapter │ Repository
-        ▼               ▼
-   uci / ubus /       SQLite
-   nft / ip / tc      /var/lib/netcore/netcore.db
-        │
-        ▼
-   Linux kernel: netfilter, nftables, dnsmasq,
-   pppd, hostapd, WireGuard, FreeRADIUS
+browser
+   │ HTTP (LAN)  REST + WebSocket
+   ▼
+nginx  ── static /www/netcore
+   │  proxy /api/ → 127.0.0.1:8080
+   ▼
+netcore-agent (Rust, axum)
+   auth · RBAC · audit · rate limit
+   billing engine (SQLite, WAL)
+   licence verifier (Ed25519 public key only)
+   │
+   ├── SystemAdapter ──► uci / ip / nft / tc / wg
+   └── SQLite ─────────► /etc/netcore/netcore.db
 ```
 
 ### SystemAdapter
 
 All kernel-touching operations go through the `SystemAdapter` trait
-(`backend/crates/netcore-agent/src/system/`). Two implementations exist:
+(`backend/crates/netcore-agent/src/system/mod.rs`). Two implementations:
 
-- `UciSystem` — issues real `uci`, `ubus`, `nft`, `ip`, `tc` and `wg`
-  commands. Used on the router.
-- `MockSystem` — deterministic in-memory implementation used by tests and by
-  developer machines. It never claims to be a router; the API reports
-  `"system": "mock"` in `/api/v1/system/info` so no UI can mistake it for
-  production data.
+- `LinuxSystem` — issues real `uci`, `ip`, `nft`, `tc` and `wg` commands.
+  Compiled on Linux; not runtime-tested on this Windows host.
+- `MockSystem` — deterministic in-memory implementation for development and
+  tests. It changes no kernel state. The API reports `"adapter": "mock"` in
+  `/api/v1/system/status` and `/api/v1/interfaces`, so no screen can mistake
+  it for production data.
 
-The adapter boundary is what makes the dashboard testable without hardware,
-and what keeps the API honest: a feature that is not implemented in the
-adapter returns 501, not a fabricated value.
+An operation the adapter cannot perform returns 501, not a fabricated value.
 
 ## 3. Configuration ownership
 
 | Layer | Owns | Never owns |
 |---|---|---|
 | UCI | interfaces, DHCP, firewall zones, rules | subscribers, invoices |
-| SQLite | subscribers, packages, invoices, payments, audits | kernel state |
-| Central PostgreSQL | businesses, plans, licences, router registry | subscriber data (unless Enterprise central subscribers is enabled and authorized) |
+| Router SQLite | subscribers, packages, invoices, payments, audit | kernel state |
+| Central database | businesses, plans, licences, router registry, platform invoices | subscriber data |
 
 The router is the source of truth for its own network state. Central is the
 source of truth for commercial state. A Central outage cannot stop routing,
 DHCP, DNS or firewall operation.
+
+Central uses SQLite in development and in the shipped schema. A PostgreSQL
+schema with row-level security is written
+(`database/migrations/central/0001_init.postgres.sql`), but the service is not
+wired to it. Do not call Central Postgres-backed until that work lands and is
+tested.
 
 ## 4. Licensing
 
@@ -88,84 +86,102 @@ Central (private key)                 Router (public key only)
 ```
 
 - Core features (`core_network`, `firewall`, `dhcp_dns`, `vpn`, `monitoring`)
-  are hard-coded as always entitled. There is no code path that revokes them.
-- Expiry affects paid modules and Central-dependent services only.
-- `grace_days` is part of the signed claims; the router cannot extend it
-  locally without breaking the signature.
-- The private key exists only in the Central deployment's secret store. It is
-  never written into an image, repository or router filesystem.
+  are hard-coded as always entitled in `Entitlements::has`. There is no code
+  path that revokes them.
+- Expiry affects paid modules only, after the signed `grace_days` window.
+- The private key is read from `NETCORE_LICENSE_SIGNING_KEY` in the Central
+  process. It is never written into the repository, an image or a router.
+- Without a key, Central refuses to issue a licence with 503. It does not
+  invent a signature.
 
 ## 5. Multi-tenancy (Central)
 
-Every business-scoped row carries `business_id`. Enforcement is layered:
+Every business-scoped row carries `business_id`. Enforcement as built:
 
-1. **Session** — the token contains `business_id` and `role`.
-2. **Middleware** — rejects any request whose path/body tenant differs from
-   the session tenant, except for platform roles.
-3. **Query layer** — every statement includes `business_id = ?`; repository
-   functions cannot be called without a tenant context.
-4. **Database** — PostgreSQL row-level security policies on business tables
-   as a final backstop (schema in `database/migrations/central`).
-5. **Tests** — `tests/integration/tenant_isolation.rs` attempts cross-tenant
-   reads and writes and asserts 404/403, never 200.
+1. **Session** — the token carries the tenant (`platform` or a business id).
+2. **Scope** — `AppState::scope` decides, once per request, whether the caller
+   may see all businesses or exactly one. Every query takes its value from
+   there.
+3. **Lookups** — a cross-business request returns 404, not 403, so the caller
+   learns nothing about whether the row exists.
+4. **Tests** — unit tests in `netcore-central/src/state.rs` assert the scope
+   matrix and that a business role cannot pass a platform permission.
+
+The PostgreSQL schema carries the same isolation as RLS policies, for when the
+service is migrated. It is not active today.
 
 ## 6. Payments
 
-Two completely separate configurations:
+Two separate configurations, and neither ships live:
 
 | | Platform owner | ISP |
 |---|---|---|
-| Purpose | subscription payments for Professional/Enterprise | subscriber internet payments |
-| Credentials | `NETCORE_PAYWAVE_*` in Central's secret store | per-business, encrypted at rest |
+| Purpose | ISP subscriptions | subscriber internet payments |
 | Ledger | `platform_payments` | `payments` |
-| Callback path | `/api/v1/platform/payments/callback` | `/api/v1/billing/payments/callback` |
+| Gateway | none configured | none configured |
 
-Rules encoded in `netcore-core::payments`:
+Rules encoded in `netcore-core::payments` and enforced by the routes:
 
 - A browser redirect never confirms a payment.
-- Confirmation requires a server-to-server verification response whose
-  amount equals the intent amount.
-- `(tenant, gateway, external_ref)` and `(tenant, idempotency_key)` are
-  unique. Replays return the original record, never a second credit.
-- Electronic payments cannot be confirmed by the manual path.
+- Confirmation requires a server-side verification response whose amount
+  equals the intent amount.
+- `(tenant, idempotency_key)` is unique. A replay returns the original
+  receipt, never a second credit.
+- The manual endpoint accepts `cash`, `bank_transfer` and `mpesa_manual`
+  only. `mpesa_stk` and `paywave` return 422
+  `gateway_verification_required`.
+- Overpayment is rejected, not clamped.
 
-Live gateway calls are disabled unless credentials are present. Without them
-the adapter returns `503 gateway_not_configured`; it does not simulate success.
+No gateway adapter is shipped enabled, because no merchant credentials or
+provider contracts exist. There are no callback routes pretending to receive
+provider traffic.
 
 ## 7. Images
 
-Built with the OpenWrt **ImageBuilder**, not a full buildroot compile.
+Built with the OpenWrt **ImageBuilder**, not a full buildroot compile (this
+host has 4 GB RAM and 2 cores; a buildroot compile is not realistic).
 
 ```text
-firmware/openwrt/
-  VERSION                 pinned release + checksums
-  imagebuilder/           downloaded by script, gitignored
-  configs/x86_64.seed     kernel/driver selection
-  packages.txt            package manifest
-  files/                  overlay: branding, netcore CLI, init, first boot
-  scripts/build-image.sh  reproducible build (Linux)
+openwrt/
+  imagebuilder/build.sh      fetch, verify, assemble, sign
+  overlay/                   procd init, uci-defaults, nginx config
+  package/netcore-agent/     SDK package Makefile
+  overlay/etc/nginx/         console + /api proxy
 ```
 
-Outputs: `NETCORE-OS-1.0-x86_64.iso`, `.img`, `-combined.img.gz`, plus
-`sha256sums.txt`. BIOS and UEFI both supported by the OpenWrt x86/64 GRUB
-image; live mode is the ISO's default, permanent install via the installer
-flow in `installer/`.
+The agent is cross-compiled as a static musl binary and baked into the
+overlay; the console bundle goes to `/www/netcore`. The ImageBuilder script
+refuses to run on anything but Linux and refuses to build if the agent binary
+is missing or not an ELF.
+
+No image exists in this tree. The CI workflow
+(`.github/workflows/image.yml`) builds one on a Linux runner and verifies
+gzip integrity; it does not boot it.
 
 ## 8. Security model
 
 - Argon2id password hashing; per-user salt; no plaintext recovery.
-- Session tokens: HMAC-SHA256, short TTL, stored as hashes, revocable.
-- RBAC matrix in `netcore-core::rbac`, tested.
-- Rate limiting on auth endpoints; lockout after repeated failures.
+- Session tokens: HMAC-SHA256, short TTL, stored as hashes, revocable; the
+  role is re-read from the database on every request.
+- RBAC matrix in `netcore-core::rbac`.
+- Login rate limiting with source lockout.
 - Audit log is append-only in the API; no delete endpoint exists.
-- Secrets from environment or encrypted file; never committed.
-- HTTPS terminated by the router's web server; HSTS on.
-- Update packages signed; licence signatures verified offline.
-- Backup archives encrypted with a key derived from an operator passphrase.
+- Secrets from environment or a root-only secret file; never committed.
+- Licence signatures verified offline; core features never gated.
+- Backup archives encrypted with an Argon2id-derived XChaCha20-Poly1305 key.
+
+Gaps, stated rather than papered over:
+
+- The console is served over HTTP on the LAN. TLS termination is not
+  configured; do not expose it beyond a trusted network.
+- The update client (signed manifests) is a stub: `/updates/check` returns
+  501.
+- MFA columns exist in the schema; no MFA flow is implemented.
 
 ## 9. Deliberate non-goals
 
 - No WinBox compatibility, no RouterOS binaries, no proprietary assets.
-- No fabricated router statistics. The mock adapter is labelled.
+- No fabricated router statistics. The mock adapter is labelled in the API.
 - No unverified throughput claims. Performance figures require hardware
   testing and are reported only when measured.
+- No fake payment confirmations, no guessed third-party endpoints.

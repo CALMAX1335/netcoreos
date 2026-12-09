@@ -7,37 +7,44 @@ not built, tested, or booted, it says so.
 
 | Area | Evidence |
 | --- | --- |
-| Domain model (billing, invoices, payments, licences, RBAC) | `cargo test -p netcore-core` — pending first green run on this host |
+| Rust workspace builds | `cargo build --workspace` finished; `netcore-agent.exe`, `netcore-central.exe`, `netcore.exe` produced |
+| Unit tests | `cargo test --workspace` — 58 passed, 0 failed: 42 core, 7 api, 5 agent, 4 central |
+| Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
+| Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
+| Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, login, `/auth/me` reports Community on the mock adapter, interfaces, system status, customers, anonymous request rejected with 401 |
+| CLI entry point | `netcore --help` lists login, status, interfaces, customers, invoices, pay, backup, license |
+| Console builds | `npm run build` — TypeScript and Vite green, 44 modules, 212.63 kB JS / 15.97 kB CSS in `web/dist` |
 | Host facts | `ENVIRONMENT-REPORT.md`; probed, not assumed |
-| Rust toolchain | `rustc 1.100.1` GNU host, links and runs a test binary |
+| Rust toolchain | `rustc 1.100.1` GNU host; MinGW-w64 16.2.0 at `%USERPROFILE%\.netcore-toolchain\mingw` supplies `dlltool` and the C compiler for `rusqlite` |
 | Node toolchain | `node v26.14.0`, `npm 11.21.3` (portable, no system install) |
-| Git | portable 2.56.1 |
+| Git | portable 2.56.1; repository initialised, first commit `8d6e17e` |
 
-The table above will be tightened as each row gains a recorded command and
-its output. Nothing in this repository claims a build that has not run.
+## Built and compiled, not yet verified end to end
 
-## Built, not yet verified by execution
-
-- `netcore-core`: money, billing lifecycle, invoices, payment verification
-  and idempotency, Ed25519 licences and entitlements, RBAC. Unit tests are
-  written; they have not yet run to green on this machine.
-- `netcore-api`: config, SQLite handle, migrations, Argon2 hashing, HMAC
-  session tokens, request authentication, login rate limiter, error
-  envelope.
-- `netcore-agent`: HTTP service, all route modules, mock and Linux system
-  adapters, encrypted backup and restore.
-- `netcore-cli`, `netcore-central`: scaffolds. See "Not built".
+- `netcore-central`: compiles and its tenant-scope unit tests pass. The HTTP
+  server has not been started as a process, and no request-level test drives
+  login, business registration, invoicing or licence issuance.
+- `netcore-cli`: compiles and its help surface runs. The commands themselves
+  have not been exercised against a live agent; only `/help` is recorded.
+- Web console: the production bundle builds, but it has not been exercised in
+  a browser against a running agent. The WebSocket telemetry feed has never
+  been observed.
+- Backups: encryption, tamper rejection and dump/restore round-trips pass as
+  unit tests. Restoring a file taken from a real router has not been done.
+- Linux system adapter: compiled, never executed. Only the mock adapter has
+  served requests on this host.
 
 ## Not built
 
-- `netcore-central` is a placeholder binary. The schema exists
-  (`database/migrations/central/0001_init.sql`), the service does not.
-- `netcore-cli` is a placeholder binary.
-- Web dashboard: not yet written.
-- OpenWrt image configuration, overlay and ImageBuilder scripts: not yet
-  written.
-- Windows manager (Tauri): not yet written; the local installer build is
-  blocked on the host (see below).
+- No bootable image exists in this tree. The ImageBuilder script and CI
+  workflow are written; neither has run.
+- Windows manager (Tauri): source not yet written; the local installer build
+  is blocked on the host (see below).
+- `netcore-central` applies the SQLite schema. A PostgreSQL schema with
+  row-level security is written (`database/migrations/central/0001_init.postgres.sql`)
+  but the binary is not wired to PostgreSQL; it must not be described as
+  Postgres-backed until that lands and is tested.
+- Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
 
@@ -56,23 +63,34 @@ checksum belongs in `dist/`.
 
 1. A payment is confirmed only by a server-side gateway verification. A
    browser redirect or a client-side "success" screen confirms nothing.
-2. Manual confirmation is allowed only for cash and bank transfer, and is
-   recorded with the user who did it.
+2. Manual confirmation is allowed only for cash, bank transfer, and manually
+   keyed M-Pesa with a reference. Gateway methods (`mpesa_stk`, `paywave`)
+   are refused with 422 rather than confirmed by hand. The acting user is
+   recorded.
 3. Idempotency keys are unique per tenant. A replay returns the original
    receipt; it never credits twice.
 4. Community edition never requires activation and never loses core router
    functions, including when a licence expires.
 5. Tenant data is scoped by `tenant_id` (router) or `business_id` (Central)
-   in every query, not only in the UI.
+   in every query, not only in the UI. A business session that names another
+   business's invoice gets 404, not a payment.
 6. Backups are encrypted with Argon2id-derived XChaCha20-Poly1305 keys. There
    is no unencrypted export that contains password hashes.
+7. A licence is valid only when its Ed25519 signature verifies. Central
+   refuses to issue one without a signing key rather than inventing a
+   placeholder.
 
 ## Next
 
-1. First green `cargo test` for `netcore-core` and `netcore-api`.
-2. Finish `netcore-agent` compile and request-level tests against the mock
-   adapter.
-3. Build `netcore-central` (Postgres), then the CLI.
-4. Web dashboard with the design tokens in `design-tokens.json`.
-5. OpenWrt overlay, ImageBuilder config, CI workflow that produces a signed
-   image on a Linux runner.
+1. Write request-level tests against the agent's mock adapter: login,
+   unlicensed-Community refusal of paid modules, expired-licence behaviour,
+   and tenant scoping.
+2. Start Central with a test signing key and drive the HTTP flow: owner login,
+   business create, invoice issue, manual payment, licence issuance and
+   verification by the agent's public key.
+3. Exercise the CLI commands against the smoke agent, not just `--help`.
+4. Serve `web/dist` through the nginx config and drive the console in a
+   browser; record the WebSocket feed result.
+5. Wire Central to PostgreSQL, apply the RLS schema, and run the same tenant
+   isolation tests against it.
+6. Build and boot an image on a Linux runner, then write the result here.

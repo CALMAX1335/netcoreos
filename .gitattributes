@@ -1,0 +1,27 @@
+# Keep line endings stable across the Windows workstation and Linux runners.
+# Shell scripts and init scripts are executed on OpenWrt; CRLF breaks them.
+* text=auto
+
+*.sh            text eol=lf
+*.sql           text eol=lf
+*.rs            text eol=lf
+*.ts            text eol=lf
+*.tsx           text eol=lf
+*.js            text eol=lf
+*.json          text eol=lf
+*.toml          text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.md            text eol=lf
+*.svg           text eol=lf
+*.conf          text eol=lf
+Dockerfile      text eol=lf
+
+# No extension: procd and first-boot scripts.
+openwrt/overlay/etc/init.d/*        text eol=lf
+openwrt/overlay/etc/uci-defaults/*  text eol=lf
+
+# PowerShell is a Windows tool here.
+*.ps1           text eol=crlf
+*.cmd           text eol=crlf
+*.bat           text eol=crlf

@@ -11,6 +11,9 @@ use tokio::process::Command;
 use super::*;
 
 pub struct LinuxSystem {
+    // Not read by the adapter today; kept so construction is uniform across
+    // adapters added later.
+    #[allow(dead_code)]
     tenant: String,
 }
 
@@ -61,11 +64,17 @@ fn unquote(s: &str) -> String {
 
 /// Split a `uci show` map into sections of the requested type.
 /// Keys are full (`firewall.@rule[0]`); properties are the trailing name.
-fn sections(map: &BTreeMap<String, String>, package: &str, ty: &str) -> Vec<(String, BTreeMap<String, String>)> {
+fn sections(
+    map: &BTreeMap<String, String>,
+    package: &str,
+    ty: &str,
+) -> Vec<(String, BTreeMap<String, String>)> {
     let prefix = format!("{package}.");
     let mut result: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     for (k, v) in map {
-        let Some(rest) = k.strip_prefix(&prefix) else { continue };
+        let Some(rest) = k.strip_prefix(&prefix) else {
+            continue;
+        };
         if let Some((sid, prop)) = rest.split_once('.') {
             if let Some((_, props)) = result.iter_mut().find(|(s, _)| s == sid) {
                 props.insert(prop.to_string(), v.clone());
@@ -115,7 +124,11 @@ impl SystemAdapter for LinuxSystem {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "NetCore OS x86-64".into());
-        let kernel = file("/proc/version").await.unwrap_or_default().trim().to_string();
+        let kernel = file("/proc/version")
+            .await
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let uptime = file("/proc/uptime")
             .await
             .and_then(|s| s.split_whitespace().next().map(parse_f64))
@@ -188,12 +201,16 @@ impl SystemAdapter for LinuxSystem {
                 .await
                 .map(|s| parse_u64(&s) as u32)
                 .unwrap_or(1500);
-            let mac = file(&format!("{base}/address")).await.map(|s| s.trim().to_string());
+            let mac = file(&format!("{base}/address"))
+                .await
+                .map(|s| s.trim().to_string());
             let speed = file(&format!("{base}/speed"))
                 .await
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .filter(|v| *v > 0);
-            let duplex = file(&format!("{base}/duplex")).await.map(|s| s.trim().to_string());
+            let duplex = file(&format!("{base}/duplex"))
+                .await
+                .map(|s| s.trim().to_string());
             let kind = interface_kind(&name);
             let addresses = interface_addresses(&name).await.unwrap_or_default();
             let disabled = uci_disabled(&uci, &name);
@@ -277,25 +294,29 @@ impl SystemAdapter for LinuxSystem {
         let mut routes = Vec::new();
         if let Some(items) = json.as_array() {
             for (idx, r) in items.iter().enumerate() {
-            let dest = r
-                .get("dst")
-                .and_then(|v| v.as_str())
-                .unwrap_or("default")
-                .to_string();
-            let dest = if dest == "default" { "0.0.0.0/0".into() } else { dest };
-            routes.push(RouteEntry {
-                id: format!("rt-{idx}-{dest}"),
-                destination: dest,
-                gateway: r.get("gateway").and_then(|v| v.as_str()).map(String::from),
-                device: r.get("dev").and_then(|v| v.as_str()).map(String::from),
-                metric: r.get("metric").and_then(|v| v.as_u64()).map(|v| v as u32),
-                protocol: r
-                    .get("protocol")
+                let dest = r
+                    .get("dst")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("boot")
-                    .to_string(),
-            });
-        }
+                    .unwrap_or("default")
+                    .to_string();
+                let dest = if dest == "default" {
+                    "0.0.0.0/0".into()
+                } else {
+                    dest
+                };
+                routes.push(RouteEntry {
+                    id: format!("rt-{idx}-{dest}"),
+                    destination: dest,
+                    gateway: r.get("gateway").and_then(|v| v.as_str()).map(String::from),
+                    device: r.get("dev").and_then(|v| v.as_str()).map(String::from),
+                    metric: r.get("metric").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    protocol: r
+                        .get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("boot")
+                        .to_string(),
+                });
+            }
         }
         Ok(routes)
     }
@@ -330,17 +351,17 @@ impl SystemAdapter for LinuxSystem {
                 } else {
                     route.destination.as_str()
                 };
-                run("uci", &["set", &format!("network.{sid}.interface={logical}")]).await?;
+                run(
+                    "uci",
+                    &["set", &format!("network.{sid}.interface={logical}")],
+                )
+                .await?;
                 run("uci", &["set", &format!("network.{sid}.target={target}")]).await?;
                 if let Some(gw) = &route.gateway {
                     run("uci", &["set", &format!("network.{sid}.gateway={gw}")]).await?;
                 }
                 if let Some(metric) = route.metric {
-                    run(
-                        "uci",
-                        &["set", &format!("network.{sid}.metric={metric}")],
-                    )
-                    .await?;
+                    run("uci", &["set", &format!("network.{sid}.metric={metric}")]).await?;
                 }
                 uci_commit("network").await?;
             }
@@ -368,12 +389,13 @@ impl SystemAdapter for LinuxSystem {
 
         let uci = uci_show("network").await?;
         for (sid, props) in sections(&uci, "network", "route") {
-            if props.get("target").map(|t| t == &route.destination).unwrap_or(false) {
-                if route.gateway.is_none()
-                    || props.get("gateway") == route.gateway.as_ref()
-                {
-                    let _ = run("uci", &["delete", &format!("network.{sid}")]).await;
-                }
+            if props
+                .get("target")
+                .map(|t| t == &route.destination)
+                .unwrap_or(false)
+                && (route.gateway.is_none() || props.get("gateway") == route.gateway.as_ref())
+            {
+                let _ = run("uci", &["delete", &format!("network.{sid}")]).await;
             }
         }
         uci_commit("network").await?;
@@ -387,7 +409,10 @@ impl SystemAdapter for LinuxSystem {
             rules.push(FirewallRule {
                 id: sid,
                 name: props.get("name").cloned().unwrap_or_default(),
-                action: props.get("target").cloned().unwrap_or_else(|| "drop".into()),
+                action: props
+                    .get("target")
+                    .cloned()
+                    .unwrap_or_else(|| "drop".into()),
                 proto: props.get("proto").cloned().unwrap_or_else(|| "all".into()),
                 src: props.get("src").cloned(),
                 dest: props.get("dest").cloned(),
@@ -405,24 +430,51 @@ impl SystemAdapter for LinuxSystem {
     async fn add_firewall_rule(&self, rule: NewFirewallRule) -> SysResult<()> {
         let action = match rule.action.as_str() {
             "accept" | "drop" | "reject" => rule.action.as_str(),
-            _ => return Err(SystemError::Invalid("action must be accept/drop/reject".into())),
+            _ => {
+                return Err(SystemError::Invalid(
+                    "action must be accept/drop/reject".into(),
+                ))
+            }
         };
         let sid = run("uci", &["add", "firewall", "rule"]).await?;
         let sid = sid.trim();
         let key = |p: &str| format!("firewall.{sid}.{p}");
-        run("uci", &["set", &format!("{}={}", key("name"), sanitize(&rule.name))]).await?;
+        run(
+            "uci",
+            &["set", &format!("{}={}", key("name"), sanitize(&rule.name))],
+        )
+        .await?;
         run("uci", &["set", &format!("{}={}", key("target"), action)]).await?;
-        run("uci", &["set", &format!("{}={}", key("proto"), sanitize(&rule.proto))]).await?;
+        run(
+            "uci",
+            &[
+                "set",
+                &format!("{}={}", key("proto"), sanitize(&rule.proto)),
+            ],
+        )
+        .await?;
         if let Some(src) = &rule.src {
             run("uci", &["set", &format!("{}=src", key("src"))]).await?;
-            run("uci", &["set", &format!("{}={}", key("src"), sanitize(src))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("src"), sanitize(src))],
+            )
+            .await?;
         }
         if let Some(dest) = &rule.dest {
             run("uci", &["set", &format!("{}=dest", key("dest"))]).await?;
-            run("uci", &["set", &format!("{}={}", key("dest"), sanitize(dest))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("dest"), sanitize(dest))],
+            )
+            .await?;
         }
         if let Some(port) = &rule.dest_port {
-            run("uci", &["set", &format!("{}={}", key("dest_port"), sanitize(port))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("dest_port"), sanitize(port))],
+            )
+            .await?;
         }
         uci_commit("firewall").await?;
         let _ = run("/etc/init.d/firewall", &["reload"]).await;
@@ -430,7 +482,11 @@ impl SystemAdapter for LinuxSystem {
     }
 
     async fn delete_firewall_rule(&self, id: &str) -> SysResult<()> {
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || "@[]_.-".contains(c)) {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@[]_.-".contains(c))
+        {
             return Err(SystemError::Invalid("invalid rule id".into()));
         }
         run("uci", &["delete", &format!("firewall.{id}")]).await?;
@@ -451,7 +507,10 @@ impl SystemAdapter for LinuxSystem {
                 src_dport: props.get("src_dport").cloned(),
                 dest_ip: props.get("dest_ip").cloned(),
                 dest_port: props.get("dest_port").cloned(),
-                target: props.get("target").cloned().unwrap_or_else(|| "DNAT".into()),
+                target: props
+                    .get("target")
+                    .cloned()
+                    .unwrap_or_else(|| "DNAT".into()),
                 enabled: props.get("enabled").map(|v| v != "0").unwrap_or(true),
             });
         }
@@ -460,22 +519,58 @@ impl SystemAdapter for LinuxSystem {
 
     async fn add_nat_rule(&self, rule: NewNatRule) -> SysResult<()> {
         if rule.dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
-            return Err(SystemError::Invalid("dest_ip must be an IPv4 address".into()));
+            return Err(SystemError::Invalid(
+                "dest_ip must be an IPv4 address".into(),
+            ));
         }
         let sid = run("uci", &["add", "firewall", "redirect"]).await?;
         let sid = sid.trim();
         let key = |p: &str| format!("firewall.{sid}.{p}");
-        run("uci", &["set", &format!("{}={}", key("name"), sanitize(&rule.name))]).await?;
+        run(
+            "uci",
+            &["set", &format!("{}={}", key("name"), sanitize(&rule.name))],
+        )
+        .await?;
         run("uci", &["set", &format!("{}=DNAT", key("target"))]).await?;
-        run("uci", &["set", &format!("{}={}", key("proto"), sanitize(&rule.proto))]).await?;
-        run("uci", &["set", &format!("{}={}", key("src"), sanitize(rule.src.as_deref().unwrap_or("wan")))]).await?;
+        run(
+            "uci",
+            &[
+                "set",
+                &format!("{}={}", key("proto"), sanitize(&rule.proto)),
+            ],
+        )
+        .await?;
+        run(
+            "uci",
+            &[
+                "set",
+                &format!(
+                    "{}={}",
+                    key("src"),
+                    sanitize(rule.src.as_deref().unwrap_or("wan"))
+                ),
+            ],
+        )
+        .await?;
         if let Some(p) = &rule.src_dport {
-            run("uci", &["set", &format!("{}={}", key("src_dport"), sanitize(p))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("src_dport"), sanitize(p))],
+            )
+            .await?;
         }
         run("uci", &["set", &format!("{}=lan", key("dest"))]).await?;
-        run("uci", &["set", &format!("{}={}", key("dest_ip"), rule.dest_ip)]).await?;
+        run(
+            "uci",
+            &["set", &format!("{}={}", key("dest_ip"), rule.dest_ip)],
+        )
+        .await?;
         if let Some(p) = &rule.dest_port {
-            run("uci", &["set", &format!("{}={}", key("dest_port"), sanitize(p))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("dest_port"), sanitize(p))],
+            )
+            .await?;
         }
         uci_commit("firewall").await?;
         let _ = run("/etc/init.d/firewall", &["reload"]).await;
@@ -483,7 +578,11 @@ impl SystemAdapter for LinuxSystem {
     }
 
     async fn delete_nat_rule(&self, id: &str) -> SysResult<()> {
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || "@[]_.-".contains(c)) {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "@[]_.-".contains(c))
+        {
             return Err(SystemError::Invalid("invalid rule id".into()));
         }
         run("uci", &["delete", &format!("firewall.{id}")]).await?;
@@ -495,7 +594,8 @@ impl SystemAdapter for LinuxSystem {
     async fn dhcp_leases(&self) -> SysResult<Vec<DhcpLease>> {
         let Some(text) = file("/tmp/dhcp.leases").await else {
             return Ok(vec![]);
-        };        let mut leases = Vec::new();
+        };
+        let mut leases = Vec::new();
         for line in text.lines() {
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() >= 4 {
@@ -503,7 +603,11 @@ impl SystemAdapter for LinuxSystem {
                     expires_at: f[0].parse().unwrap_or(0),
                     mac: f[1].to_string(),
                     ip: f[2].to_string(),
-                    hostname: if f[3] == "*" { String::new() } else { f[3].to_string() },
+                    hostname: if f[3] == "*" {
+                        String::new()
+                    } else {
+                        f[3].to_string()
+                    },
                     client_id: f.get(4).map(|s| s.to_string()),
                 });
             }
@@ -547,11 +651,18 @@ impl SystemAdapter for LinuxSystem {
                 current = f[0].to_string();
             } else if f.len() >= 8 {
                 peers.push(VpnPeer {
-                    interface: if current.is_empty() { f[0].to_string() } else { current.clone() },
+                    interface: if current.is_empty() {
+                        f[0].to_string()
+                    } else {
+                        current.clone()
+                    },
                     public_key: f.get(1).unwrap_or(&"").to_string(),
                     endpoint: f.get(3).map(|s| s.to_string()).filter(|s| s != "(none)"),
                     allowed_ips: f.get(4).unwrap_or(&"").to_string(),
-                    latest_handshake: f.get(5).and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0),
+                    latest_handshake: f
+                        .get(5)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|v| *v > 0),
                     rx_bytes: f.get(6).and_then(|s| s.parse().ok()).unwrap_or(0),
                     tx_bytes: f.get(7).and_then(|s| s.parse().ok()).unwrap_or(0),
                 });
@@ -571,10 +682,28 @@ impl SystemAdapter for LinuxSystem {
         let sid = run("uci", &["add", "network", &section_ty]).await?;
         let sid = sid.trim();
         let key = |p: &str| format!("network.{sid}.{p}");
-        run("uci", &["set", &format!("{}={}", key("public_key"), sanitize(&peer.public_key))]).await?;
-        run("uci", &["set", &format!("{}={}", key("allowed_ips"), sanitize(&peer.allowed_ips))]).await?;
+        run(
+            "uci",
+            &[
+                "set",
+                &format!("{}={}", key("public_key"), sanitize(&peer.public_key)),
+            ],
+        )
+        .await?;
+        run(
+            "uci",
+            &[
+                "set",
+                &format!("{}={}", key("allowed_ips"), sanitize(&peer.allowed_ips)),
+            ],
+        )
+        .await?;
         if let Some(ep) = &peer.endpoint {
-            run("uci", &["set", &format!("{}={}", key("endpoint"), sanitize(ep))]).await?;
+            run(
+                "uci",
+                &["set", &format!("{}={}", key("endpoint"), sanitize(ep))],
+            )
+            .await?;
         }
         uci_commit("network").await?;
         Ok(())
@@ -585,7 +714,11 @@ impl SystemAdapter for LinuxSystem {
         let ty = format!("wireguard_{interface}");
         let mut found = false;
         for (sid, props) in sections(&uci, "network", &ty) {
-            if props.get("public_key").map(|k| k == public_key).unwrap_or(false) {
+            if props
+                .get("public_key")
+                .map(|k| k == public_key)
+                .unwrap_or(false)
+            {
                 run("uci", &["delete", &format!("network.{sid}")]).await?;
                 found = true;
             }
@@ -625,13 +758,20 @@ impl SystemAdapter for LinuxSystem {
     }
 
     async fn set_uci(&self, package: &str, key: &str, value: &str) -> SysResult<()> {
-        if !package.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return Err(SystemError::Invalid("invalid package".into()));
         }
         if key.is_empty() || key.contains('=') {
             return Err(SystemError::Invalid("invalid key".into()));
         }
-        run("uci", &["set", &format!("{package}.{key}={}", sanitize(value))]).await?;
+        run(
+            "uci",
+            &["set", &format!("{package}.{key}={}", sanitize(value))],
+        )
+        .await?;
         uci_commit(package).await?;
         Ok(())
     }
@@ -661,7 +801,11 @@ impl SystemAdapter for LinuxSystem {
         }
         match domain {
             Some(d) if !d.trim().is_empty() => {
-                run("uci", &["set", &format!("dhcp.@dnsmasq[0].domain={}", sanitize(d))]).await?;
+                run(
+                    "uci",
+                    &["set", &format!("dhcp.@dnsmasq[0].domain={}", sanitize(d))],
+                )
+                .await?;
             }
             _ => {
                 let _ = run("uci", &["-q", "delete", "dhcp.@dnsmasq[0].domain"]).await;
@@ -710,14 +854,22 @@ fn uci_disabled(uci: &BTreeMap<String, String>, device: &str) -> bool {
     for (k, v) in uci {
         if k.ends_with(".device") && v == device {
             if let Some(section) = k.strip_suffix(".device") {
-                if uci.get(&format!("{section}.disabled")).map(|d| d == "1").unwrap_or(false) {
+                if uci
+                    .get(&format!("{section}.disabled"))
+                    .map(|d| d == "1")
+                    .unwrap_or(false)
+                {
                     return true;
                 }
             }
         }
         if k.starts_with("network.") && !k.contains('.') && v == device {
             let section = k;
-            if uci.get(&format!("{section}.disabled")).map(|d| d == "1").unwrap_or(false) {
+            if uci
+                .get(&format!("{section}.disabled"))
+                .map(|d| d == "1")
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -730,11 +882,20 @@ async fn uci_section_for_device(package: &str, device: &str) -> SysResult<Option
     for (k, v) in &uci {
         if let Some(section) = k.strip_suffix(".device") {
             if v == device {
-                return Ok(Some(section.trim_start_matches(&format!("{package}.")).to_string()));
+                return Ok(Some(
+                    section
+                        .trim_start_matches(&format!("{package}."))
+                        .to_string(),
+                ));
             }
         }
-        if k.starts_with(&format!("{package}.")) && !k[package.len() + 1..].contains('.') && v == device {
-            return Ok(Some(k.trim_start_matches(&format!("{package}.")).to_string()));
+        if k.starts_with(&format!("{package}."))
+            && !k[package.len() + 1..].contains('.')
+            && v == device
+        {
+            return Ok(Some(
+                k.trim_start_matches(&format!("{package}.")).to_string(),
+            ));
         }
     }
     Ok(None)
@@ -784,6 +945,7 @@ async fn reload_named(service: &str) -> SysResult<()> {
 
 // `tenant` is not used by the Linux adapter today; kept so the adapter's
 // construction stays uniform with other adapters added later.
+#[allow(dead_code)]
 impl LinuxSystem {
     pub fn tenant(&self) -> &str {
         &self.tenant

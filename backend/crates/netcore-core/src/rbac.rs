@@ -113,8 +113,12 @@ impl Role {
 
             Role::BusinessOwner => !matches!(
                 permission,
-                ManagePlatformSettings | ManageBusinesses | ManagePlans | ManageLicenses
-                    | ManageReleases | ManageSupport
+                ManagePlatformSettings
+                    | ManageBusinesses
+                    | ManagePlans
+                    | ManageLicenses
+                    | ManageReleases
+                    | ManageSupport
             ),
 
             Role::BusinessAdmin => matches!(
@@ -175,6 +179,7 @@ impl Role {
                     | ViewReports
                     | ManageSmsWallet
                     | ViewSubscribers
+                    | ViewMonitoring
             ),
 
             Role::ReadOnly => matches!(
