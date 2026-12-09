@@ -1,0 +1,8 @@
+[package]
+name = "netcore-central"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NetCore Central — platform operator SaaS API"
+
+[dependencies]

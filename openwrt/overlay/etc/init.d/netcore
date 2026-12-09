@@ -1,0 +1,55 @@
+#!/bin/sh /etc/rc.common
+# NetCore OS agent service.
+# The agent binds to loopback; uhttpd proxies /api to it.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/sbin/netcore-agent
+DATA_DIR=/etc/netcore
+DB_PATH=$DATA_DIR/netcore.db
+SECRET_FILE=$DATA_DIR/token.secret
+
+start_service() {
+	[ -x "$PROG" ] || {
+		logger -t netcore "agent binary missing at $PROG"
+		return 1
+	}
+
+	mkdir -p "$DATA_DIR"
+	chmod 700 "$DATA_DIR"
+
+	if [ ! -s "$SECRET_FILE" ]; then
+		# 48 random bytes, hex encoded, mode 600. Never reused across flashes.
+		umask 077
+		head -c 48 /dev/urandom | hexdump -v -e '/1 "%02x"' > "$SECRET_FILE"
+		chmod 600 "$SECRET_FILE"
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param env \
+		NETCORE_BIND=127.0.0.1:8080 \
+		NETCORE_DATA_DIR="$DATA_DIR" \
+		NETCORE_DB="$DB_PATH" \
+		NETCORE_TENANT="${NETCORE_TENANT:-local}" \
+		RUST_LOG=info
+	# The secret is read from the file by the agent itself, not exported into
+	# the process list.
+	procd_set_param file "$SECRET_FILE"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_set_param stdout 1
+	procd_set_param limits nofile="4096 4096"
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger netcore
+}

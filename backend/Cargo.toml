@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/netcore-core",
+    "crates/netcore-api",
+    "crates/netcore-agent",
+    "crates/netcore-central",
+    "crates/netcore-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["NetCore OS"]
+rust-version = "1.78"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+axum = { version = "0.7", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "signal", "fs"] }
+rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+clap = { version = "4", features = ["derive", "env"] }
+ureq = { version = "2", features = ["json"] }
+tower-http = { version = "0.5", features = ["trace", "cors", "limit"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

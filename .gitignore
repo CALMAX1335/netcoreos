@@ -1,0 +1,49 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.orig
+
+# Node
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Local state and secrets
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+secrets/
+*.pem
+*.key
+!branding/**/*.svg
+
+# Build outputs
+releases/iso/*.iso
+releases/iso/*.img
+releases/iso/*.gz
+releases/windows/*.exe
+releases/windows/*.msi
+firmware/openwrt/build/
+firmware/openwrt/imagebuilder/
+firmware/openwrt/bin/
+firmware/openwrt/dl/
+firmware/openwrt/tmp/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

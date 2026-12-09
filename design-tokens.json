@@ -1,0 +1,61 @@
+{
+  "$schema": "https://design-tokens.org/schema.json",
+  "name": "NetCore OS",
+  "version": "1.0.0",
+  "description": "Single source of truth for colour, type and spacing across the router UI, Central and the Windows manager.",
+  "color": {
+    "navy": { "value": "#0B1F3A", "type": "color", "comment": "Primary surface, headers, brand" },
+    "deep": { "value": "#071426", "type": "color", "comment": "Dark theme background" },
+    "electric": { "value": "#1677FF", "type": "color", "comment": "Primary action, focus, links" },
+    "cyan": { "value": "#00C2D7", "type": "color", "comment": "Accent, live data, highlights" },
+    "bg": { "value": "#F4F7FB", "type": "color", "comment": "Light theme page background" },
+    "surface": { "value": "#FFFFFF", "type": "color", "comment": "Cards, panels" },
+    "border": { "value": "#DCE3ED", "type": "color", "comment": "Dividers, input borders" },
+    "text": { "value": "#172B4D", "type": "color", "comment": "Primary text" },
+    "muted": { "value": "#718096", "type": "color", "comment": "Secondary text, labels" },
+    "success": { "value": "#12A150", "type": "color" },
+    "warning": { "value": "#E8A317", "type": "color" },
+    "danger": { "value": "#D64545", "type": "color" }
+  },
+  "font": {
+    "sans": { "value": "Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif", "type": "fontFamily" },
+    "mono": { "value": "JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace", "type": "fontFamily" },
+    "size": {
+      "xs": { "value": "0.75rem", "type": "dimension" },
+      "sm": { "value": "0.875rem", "type": "dimension" },
+      "base": { "value": "1rem", "type": "dimension" },
+      "lg": { "value": "1.125rem", "type": "dimension" },
+      "xl": { "value": "1.5rem", "type": "dimension" },
+      "display": { "value": "2rem", "type": "dimension" }
+    }
+  },
+  "space": {
+    "1": { "value": "0.25rem", "type": "dimension" },
+    "2": { "value": "0.5rem", "type": "dimension" },
+    "3": { "value": "0.75rem", "type": "dimension" },
+    "4": { "value": "1rem", "type": "dimension" },
+    "6": { "value": "1.5rem", "type": "dimension" },
+    "8": { "value": "2rem", "type": "dimension" }
+  },
+  "radius": {
+    "sm": { "value": "4px", "type": "dimension" },
+    "md": { "value": "8px", "type": "dimension" },
+    "lg": { "value": "12px", "type": "dimension" }
+  },
+  "theme": {
+    "light": {
+      "page": "{color.bg}",
+      "surface": "{color.surface}",
+      "text": "{color.text}",
+      "muted": "{color.muted}",
+      "border": "{color.border}"
+    },
+    "dark": {
+      "page": "{color.deep}",
+      "surface": "{color.navy}",
+      "text": "#E6EDF7",
+      "muted": "#8FA3BF",
+      "border": "#1E3556"
+    }
+  }
+}

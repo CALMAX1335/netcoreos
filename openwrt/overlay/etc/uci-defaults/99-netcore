@@ -1,0 +1,42 @@
+#!/bin/sh
+# First-boot configuration for NetCore OS. Runs once, then deletes itself.
+
+set -eu
+
+. /lib/functions.sh
+
+# Identity
+uci -q batch <<-EOF
+	set system.@system[0].hostname='netcore'
+	set system.@system[0].timezone='EAT-3'
+	set system.@system[0].zonename='Africa/Nairobi'
+	commit system
+EOF
+
+# The web console is served by uhttpd over TLS. Replace the self-signed
+# certificate on first login; the console warns until it is replaced.
+uci -q batch <<-EOF
+	set uhttpd.main.redirect_https='1'
+	set uhttpd.main.listen_http='0.0.0.0:80'
+	set uhttpd.main.listen_https='0.0.0.0:443'
+	commit uhttpd
+EOF
+
+# Proxy the API and the event socket to the local agent.
+if ! uci -q show uhttpd.netcore >/dev/null 2>&1; then
+	uci -q batch <<-EOF
+		add uhttpd netcore
+		set uhttpd.netcore.listen_http='127.0.0.1:8081'
+		set uhttpd.netcore.home='/www/netcore'
+		commit uhttpd
+	EOF
+fi
+
+/etc/init.d/netcore enable
+/etc/init.d/netcore start
+
+# Do not leave the default WAN firewall open on first boot.
+uci -q set firewall.@defaults[0].input='REJECT' || true
+uci -q commit firewall || true
+
+exit 0

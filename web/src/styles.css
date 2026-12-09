@@ -1,0 +1,33 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-canvas text-ink font-sans;
+}
+
+/* Focus ring is deliberate: keyboard users must see where they are. */
+:focus-visible {
+  outline: 2px solid #1677ff;
+  outline-offset: 2px;
+}
+
+::selection {
+  background: #00c2d7;
+  color: #071426;
+}
+
+.scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: #dce3ed transparent;
+}

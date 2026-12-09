@@ -1,0 +1,71 @@
+name: image
+
+# Builds a bootable OpenWrt image with the NetCore overlay.
+# Manual trigger only: images are release artefacts, not a per-commit product.
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: OpenWrt release to build against
+        required: true
+        default: "24.10.0"
+      target:
+        description: ImageBuilder target
+        required: true
+        default: x86/64
+      profile:
+        description: Device profile
+        required: true
+        default: generic
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build agent package
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          . "$HOME/.cargo/env"
+          cd backend
+          cargo build --release -p netcore-agent
+
+      - name: Build web console
+        run: |
+          cd web
+          npm ci
+          npm run build
+
+      - name: Build image
+        env:
+          OPENWRT_VERSION: ${{ inputs.openwrt_version }}
+          OPENWRT_TARGET: ${{ inputs.target }}
+          OPENWRT_PROFILE: ${{ inputs.profile }}
+          OPENWRT_SHA256: ${{ vars.OPENWRT_SHA256 }}
+        run: |
+          chmod +x openwrt/imagebuilder/build.sh
+          ./openwrt/imagebuilder/build.sh
+
+      - name: Verify image structure
+        run: |
+          set -e
+          ls -lh dist/
+          # A gzip-compressed disk image must actually be gzip.
+          for f in dist/netcore-os-*/*.img.gz; do gzip -t "$f"; done
+          echo "checked $(ls dist/netcore-os-*/*.img.gz | wc -l) image(s)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcore-os-image
+          path: dist/
+          retention-days: 30
+
+      - name: Release notes
+        run: |
+          echo "Built but not booted on CI hardware." >> dist/BUILD-NOTES.txt
+          echo "Boot verification must be recorded in DEVELOPMENT-STATUS.md." >> dist/BUILD-NOTES.txt
