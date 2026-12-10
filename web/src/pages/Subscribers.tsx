@@ -9,6 +9,7 @@ import {
   Field,
   Input,
   PageHeader,
+  Select,
   Table,
   Td,
 } from "../components/ui";
@@ -26,10 +27,19 @@ interface Customer {
 
 interface SubRow {
   id: string;
+  package_id: string;
   package: string;
+  price_cents: number;
   state: string;
   period_end: string;
   auto_renew: boolean;
+}
+
+interface PackageLite {
+  id: string;
+  name: string;
+  price_cents: number;
+  active: boolean;
 }
 
 interface InvRow {
@@ -290,98 +300,231 @@ function CustomerDetail({ id, error }: { id: string; error: (e: unknown) => void
     subscriptions: SubRow[];
     invoices: InvRow[];
   } | null>(null);
+  const [packages, setPackages] = useState<PackageLite[]>([]);
+  const [adding, setAdding] = useState(false);
+  const [packageId, setPackageId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.get<typeof data>(`/billing/customers/${id}`);
+      setData(res);
+    } catch (err) {
+      error(err);
+    }
+  }, [id, error]);
 
   useEffect(() => {
-    let cancelled = false;
+    void load();
+  }, [load]);
+
+  useEffect(() => {
     api
-      .get<typeof data>(`/billing/customers/${id}`)
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (!cancelled) error(err);
+      .get<{ packages: PackageLite[] }>("/billing/packages")
+      .then((r) => setPackages(r.packages.filter((p) => p.active)))
+      .catch((err) => error(err));
+  }, [error]);
+
+  async function createSubscription() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.post("/billing/subscriptions", { customer_id: id, package_id: packageId });
+      setAdding(false);
+      setPackageId("");
+      setNotice("Subscription created. Issue its invoice, record the payment, then activate it.");
+      await load();
+    } catch (err) {
+      error(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function invoiceSubscription(sub: SubRow) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.post<{ number: string }>("/billing/invoices", {
+        customer_id: id,
+        subscription_id: sub.id,
+        due_days: 7,
+        lines: [
+          {
+            description: `${sub.package} subscription`,
+            quantity: 1,
+            unit_price_cents: sub.price_cents,
+          },
+        ],
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [id, error]);
+      setNotice(`Invoice ${res.number} issued. Record the payment in Billing, then activate.`);
+      await load();
+    } catch (err) {
+      error(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function activateSubscription(sub: SubRow) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await api.post(`/billing/subscriptions/${sub.id}/activate`);
+      setNotice(`Subscription activated on ${sub.package}.`);
+      await load();
+    } catch (err) {
+      error(err);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   if (!data) return <Card title="Customer">{<Empty>Loading…</Empty>}</Card>;
 
   const c = data.customer;
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Card title={`${c.full_name} · ${c.account_number}`}>
-        <dl className="grid grid-cols-2 gap-3 text-sm">
-          <div>
-            <dt className="text-xs text-muted">Phone</dt>
-            <dd className="font-mono">{c.phone}</dd>
-          </div>
-          <div>
-            <dt className="text-xs text-muted">Email</dt>
-            <dd>{c.email ?? "—"}</dd>
-          </div>
-          <div>
-            <dt className="text-xs text-muted">Address</dt>
-            <dd>{c.address ?? "—"}</dd>
-          </div>
-          <div>
-            <dt className="text-xs text-muted">Status</dt>
-            <dd className="mt-0.5">
-              <Badge value={c.status} />
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-muted">Installed</dt>
-            <dd>{c.installation_date ?? "—"}</dd>
-          </div>
-          <div>
-            <dt className="text-xs text-muted">GPS</dt>
-            <dd className="font-mono text-xs">{c.gps ?? "—"}</dd>
-          </div>
-        </dl>
-        {c.notes && <p className="mt-4 border-t border-line pt-3 text-sm text-muted">{c.notes}</p>}
-      </Card>
+    <div className="space-y-4">
+      {notice && (
+        <div className="rounded-md border border-success/30 bg-success/5 px-3 py-2 text-sm text-success">
+          {notice}
+        </div>
+      )}
 
-      <Card title="Subscriptions">
-        {data.subscriptions.length === 0 ? (
-          <Empty>No subscription on this account.</Empty>
-        ) : (
-          <Table head={["Package", "State", "Period ends", "Renews"]}>
-            {data.subscriptions.map((s) => (
-              <tr key={s.id}>
-                <Td>{s.package}</Td>
-                <Td>
-                  <Badge value={s.state} />
-                </Td>
-                <Td>{s.period_end}</Td>
-                <Td>{s.auto_renew ? "yes" : "no"}</Td>
-              </tr>
-            ))}
-          </Table>
-        )}
-      </Card>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card title={`${c.full_name} · ${c.account_number}`}>
+          <dl className="grid grid-cols-2 gap-3 text-sm">
+            <div>
+              <dt className="text-xs text-muted">Phone</dt>
+              <dd className="font-mono">{c.phone}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Email</dt>
+              <dd>{c.email ?? "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Address</dt>
+              <dd>{c.address ?? "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Status</dt>
+              <dd className="mt-0.5">
+                <Badge value={c.status} />
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">Installed</dt>
+              <dd>{c.installation_date ?? "—"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted">GPS</dt>
+              <dd className="font-mono text-xs">{c.gps ?? "—"}</dd>
+            </div>
+          </dl>
+          {c.notes && (
+            <p className="mt-4 border-t border-line pt-3 text-sm text-muted">{c.notes}</p>
+          )}
+        </Card>
 
-      <Card title="Invoices" className="lg:col-span-2">
-        {data.invoices.length === 0 ? (
-          <Empty>No invoices issued.</Empty>
-        ) : (
-          <Table head={["Number", "Status", "Due", "Total", "Paid", "Balance"]}>
-            {data.invoices.map((i) => (
-              <tr key={i.id}>
-                <Td mono>{i.number}</Td>
-                <Td>
-                  <Badge value={i.status} />
-                </Td>
-                <Td>{i.due_date}</Td>
-                <Td mono>{formatKes(i.total_cents)}</Td>
-                <Td mono>{formatKes(i.paid_cents)}</Td>
-                <Td mono>{formatKes(i.balance_cents)}</Td>
-              </tr>
-            ))}
-          </Table>
-        )}
-      </Card>
+        <Card
+          title="Subscriptions"
+          actions={
+            <Button variant="ghost" onClick={() => setAdding((v) => !v)}>
+              {adding ? "Close" : "Add subscription"}
+            </Button>
+          }
+        >
+          {adding && (
+            <div className="mb-4 rounded-lg border border-line bg-canvas p-4">
+              {packages.length === 0 ? (
+                <p className="text-sm text-muted">
+                  No active packages. Create one in Billing first.
+                </p>
+              ) : (
+                <div className="flex flex-wrap items-end gap-3">
+                  <div className="min-w-48 flex-1">
+                    <Field label="Package">
+                      <Select value={packageId} onChange={setPackageId}>
+                        <option value="">Select a package</option>
+                        {packages.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} · {formatKes(p.price_cents)}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+                  </div>
+                  <Button
+                    onClick={() => void createSubscription()}
+                    disabled={busy || packageId === ""}
+                  >
+                    Create subscription
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {data.subscriptions.length === 0 ? (
+            <Empty>No subscription on this account.</Empty>
+          ) : (
+            <Table head={["Package", "State", "Period ends", "Renews", ""]}>
+              {data.subscriptions.map((s) => (
+                <tr key={s.id}>
+                  <Td>{s.package}</Td>
+                  <Td>
+                    <Badge value={s.state} />
+                  </Td>
+                  <Td>{s.period_end}</Td>
+                  <Td>{s.auto_renew ? "yes" : "no"}</Td>
+                  <Td>
+                    {["pending", "expired", "suspended", "grace"].includes(s.state) && (
+                      <div className="flex gap-3">
+                        <button
+                          className="text-xs text-electric hover:underline disabled:opacity-50"
+                          disabled={busy}
+                          onClick={() => void invoiceSubscription(s)}
+                        >
+                          Create invoice
+                        </button>
+                        <button
+                          className="text-xs text-electric hover:underline disabled:opacity-50"
+                          disabled={busy}
+                          onClick={() => void activateSubscription(s)}
+                        >
+                          Activate
+                        </button>
+                      </div>
+                    )}
+                  </Td>
+                </tr>
+              ))}
+            </Table>
+          )}
+        </Card>
+
+        <Card title="Invoices" className="lg:col-span-2">
+          {data.invoices.length === 0 ? (
+            <Empty>No invoices issued.</Empty>
+          ) : (
+            <Table head={["Number", "Status", "Due", "Total", "Paid", "Balance"]}>
+              {data.invoices.map((i) => (
+                <tr key={i.id}>
+                  <Td mono>{i.number}</Td>
+                  <Td>
+                    <Badge value={i.status} />
+                  </Td>
+                  <Td>{i.due_date}</Td>
+                  <Td mono>{formatKes(i.total_cents)}</Td>
+                  <Td mono>{formatKes(i.paid_cents)}</Td>
+                  <Td mono>{formatKes(i.balance_cents)}</Td>
+                </tr>
+              ))}
+            </Table>
+          )}
+        </Card>
+      </div>
     </div>
   );
 }

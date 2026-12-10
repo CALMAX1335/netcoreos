@@ -78,6 +78,7 @@ export default function Billing() {
   const [notice, setNotice] = useState<string | null>(null);
   const [paying, setPaying] = useState<Invoice | null>(null);
   const [invoicing, setInvoicing] = useState(false);
+  const [packaging, setPackaging] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -128,7 +129,21 @@ export default function Billing() {
             <Button variant="ghost" onClick={() => void runRenewals()}>
               Run renewals
             </Button>
-            <Button onClick={() => setInvoicing((v) => !v)}>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setPackaging((v) => !v);
+                setInvoicing(false);
+              }}
+            >
+              {packaging ? "Close package form" : "Add package"}
+            </Button>
+            <Button
+              onClick={() => {
+                setInvoicing((v) => !v);
+                setPackaging(false);
+              }}
+            >
               {invoicing ? "Close" : "New invoice"}
             </Button>
           </div>
@@ -164,6 +179,21 @@ export default function Billing() {
               onDone={async (number) => {
                 setInvoicing(false);
                 setNotice(`Invoice ${number} issued`);
+                await load();
+              }}
+              onError={setError}
+            />
+          </Card>
+        </div>
+      )}
+
+      {packaging && (
+        <div className="mt-4">
+          <Card title="Add a package">
+            <NewPackage
+              onDone={async (name) => {
+                setPackaging(false);
+                setNotice(`Package ${name} created`);
                 await load();
               }}
               onError={setError}
@@ -391,6 +421,132 @@ function NewInvoice({
           }
         >
           Issue invoice
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function NewPackage({
+  onDone,
+  onError,
+}: {
+  onDone: (name: string) => Promise<void>;
+  onError: (e: unknown) => void;
+}) {
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState("pppoe");
+  const [priceCents, setPriceCents] = useState("");
+  const [periodDays, setPeriodDays] = useState("30");
+  const [dataCap, setDataCap] = useState("");
+  const [downKbps, setDownKbps] = useState("10000");
+  const [upKbps, setUpKbps] = useState("5000");
+  const [graceDays, setGraceDays] = useState("3");
+  const [busy, setBusy] = useState(false);
+
+  async function submit() {
+    setBusy(true);
+    try {
+      const res = await api.post<{ id: string; name: string }>("/billing/packages", {
+        name: name.trim(),
+        kind,
+        price_cents: Math.round(Number(priceCents)),
+        period_days: Number(periodDays),
+        data_cap_mb: dataCap.trim() === "" ? null : Number(dataCap),
+        down_kbps: Number(downKbps),
+        up_kbps: Number(upKbps),
+        grace_days: Number(graceDays),
+      });
+      await onDone(res.name);
+    } catch (err) {
+      onError(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+      <div className="lg:col-span-2">
+        <Field label="Name">
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Home 10M"
+          />
+        </Field>
+      </div>
+      <Field label="Kind">
+        <Select value={kind} onChange={setKind}>
+          <option value="pppoe">PPPoE</option>
+          <option value="hotspot">Hotspot</option>
+          <option value="static">Static</option>
+        </Select>
+      </Field>
+      <Field label="Price (cents)">
+        <Input
+          type="number"
+          min={1}
+          value={priceCents}
+          onChange={(e) => setPriceCents(e.target.value)}
+          placeholder="250000"
+        />
+      </Field>
+      <Field label="Period (days)">
+        <Input
+          type="number"
+          min={1}
+          value={periodDays}
+          onChange={(e) => setPeriodDays(e.target.value)}
+        />
+      </Field>
+      <Field label="Data cap (MB)">
+        <Input
+          type="number"
+          min={1}
+          value={dataCap}
+          onChange={(e) => setDataCap(e.target.value)}
+          placeholder="Unlimited"
+        />
+      </Field>
+      <Field label="Down (kbps)">
+        <Input
+          type="number"
+          min={1}
+          value={downKbps}
+          onChange={(e) => setDownKbps(e.target.value)}
+        />
+      </Field>
+      <Field label="Up (kbps)">
+        <Input
+          type="number"
+          min={1}
+          value={upKbps}
+          onChange={(e) => setUpKbps(e.target.value)}
+        />
+      </Field>
+      <Field label="Grace (days)">
+        <Input
+          type="number"
+          min={0}
+          value={graceDays}
+          onChange={(e) => setGraceDays(e.target.value)}
+        />
+      </Field>
+      <div className="flex items-end lg:col-span-2">
+        <Button
+          onClick={() => void submit()}
+          disabled={
+            busy ||
+            name.trim() === "" ||
+            Number(priceCents) <= 0 ||
+            Number(periodDays) < 1 ||
+            Number(downKbps) < 1 ||
+            Number(upKbps) < 1 ||
+            Number(graceDays) < 0
+          }
+        >
+          Create package
         </Button>
       </div>
     </div>

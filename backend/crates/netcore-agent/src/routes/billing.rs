@@ -213,7 +213,7 @@ async fn customer_get(
         .db
         .with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT s.id, p.name, s.state, s.current_period_end, s.auto_renew
+                "SELECT s.id, p.id, p.name, p.price_cents, s.state, s.current_period_end, s.auto_renew
                  FROM subscriptions s JOIN internet_packages p ON p.id = s.package_id
                  WHERE s.customer_id = ?1 ORDER BY s.created_at DESC",
             )?;
@@ -221,10 +221,12 @@ async fn customer_get(
                 .query_map([&id], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?,
-                        "package": r.get::<_, String>(1)?,
-                        "state": r.get::<_, String>(2)?,
-                        "period_end": r.get::<_, String>(3)?,
-                        "auto_renew": r.get::<_, i64>(4)? == 1,
+                        "package_id": r.get::<_, String>(1)?,
+                        "package": r.get::<_, String>(2)?,
+                        "price_cents": r.get::<_, i64>(3)?,
+                        "state": r.get::<_, String>(4)?,
+                        "period_end": r.get::<_, String>(5)?,
+                        "auto_renew": r.get::<_, i64>(6)? == 1,
                     }))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;

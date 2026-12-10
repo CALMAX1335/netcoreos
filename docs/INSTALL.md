@@ -175,9 +175,10 @@ and its `/www/netcore` path have not run on a router yet.
 
 The licence-gated path has an automated browser test. It starts the real
 Central and agent binaries, has Central sign a Professional licence, has the
-agent verify it offline, seeds a customer, then issues an invoice, records a
-payment, reloads to prove persistence, and checks the System page. Build the
-workspace first, point the suite at the binaries, and run it:
+agent verify it offline, seeds a customer, then creates a package, attaches it
+to the customer, issues and pays the subscription invoice, and confirms the
+subscription activates. Build the workspace first, point the suite at the
+binaries, and run it:
 
 ```powershell
 cd web
