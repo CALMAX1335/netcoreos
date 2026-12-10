@@ -121,6 +121,7 @@ const badgeTone: Record<string, string> = {
   pending: "bg-warning/10 text-[#9A6B00]",
   partially_paid: "bg-warning/10 text-[#9A6B00]",
   overdue: "bg-danger/10 text-danger",
+  invalid: "bg-danger/10 text-danger",
   suspended: "bg-danger/10 text-danger",
   expired: "bg-danger/10 text-danger",
   down: "bg-danger/10 text-danger",

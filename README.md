@@ -51,6 +51,12 @@ The agent's HTTP surface can be checked without a router:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-agent.ps1
 ```
 
+Three smoke scripts exist: `smoke-agent.ps1` (Community router surface),
+`smoke-central.ps1` (platform billing and tenant isolation), and
+`smoke-e2e.ps1` (Central signs a licence, the agent verifies it offline, paid
+modules unlock, and the CLI operates the router). Each uses throwaway
+directories and process-scoped PowerShell flags.
+
 On Windows without elevation, the Rust backend, CLI and console can be built
 and tested; the OS image cannot. See `ENVIRONMENT-REPORT.md` and
 `DEVELOPMENT-STATUS.md`.

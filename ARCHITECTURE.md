@@ -93,6 +93,9 @@ Central (private key)                 Router (public key only)
   process. It is never written into the repository, an image or a router.
 - Without a key, Central refuses to issue a licence with 503. It does not
   invent a signature.
+- The matching public key is served by `GET /api/v1/license-public-key`, so a
+  router is provisioned from the platform rather than from a copied constant.
+  It is public by design: verification is offline and needs no shared secret.
 
 ## 5. Multi-tenancy (Central)
 

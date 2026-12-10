@@ -129,7 +129,11 @@ export default function System() {
                 <Row label="Admins allowed">{license.admins_max}</Row>
                 <Row label="Expires">{formatDate(license.expires_at)}</Row>
                 <Row label="Signature">
-                  <Badge value={license.signature_verified ? "active" : "pending"} />
+                  {license.license_id ? (
+                    <Badge value={license.signature_verified ? "active" : "invalid"} />
+                  ) : (
+                    <span className="text-xs text-muted">not required</span>
+                  )}
                 </Row>
                 <Row label="Commercial validity">
                   <Badge value={license.commercial_valid ? "active" : "expired"} />
@@ -176,7 +180,7 @@ export default function System() {
                 </Row>
                 <Row label="Version">{me.version}</Row>
                 <Row label="System adapter">
-                  <Badge value={me.system === "linux" ? "active" : "pending"} />
+                  <Badge value={me.system === "linux" ? "active" : "mock"} />
                   <span className="ml-2 text-xs text-muted">{me.system}</span>
                 </Row>
                 <Row label="Signed in as">{me.user.username}</Row>

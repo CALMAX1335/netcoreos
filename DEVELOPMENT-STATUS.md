@@ -1,6 +1,6 @@
 # Development status
 
-Last updated: 2026-12-09. This file is the honest ledger. If something is
+Last updated: 2026-12-10. This file is the honest ledger. If something is
 not built, tested, or booted, it says so.
 
 ## Verified working
@@ -13,26 +13,31 @@ not built, tested, or booted, it says so.
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
 | Central HTTP smoke | `scripts/smoke-central.ps1` against the built binary and a throwaway SQLite file: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature |
-| CLI entry point | `netcore --help` lists login, status, interfaces, customers, invoices, pay, backup, license |
-| Console builds | `npm run build` — TypeScript and Vite green, 44 modules, 212.63 kB JS / 15.97 kB CSS in `web/dist` |
+| End-to-end licence chain | `scripts/smoke-e2e.ps1`: Central signs a Professional licence, the agent starts with `NETCORE_LICENSE_FILE` and `NETCORE_LICENSE_PUBKEY`, verifies the signature offline, and reports edition `professional` with 13 modules. No online check. |
+| CLI against a live agent | Same script: login via `--password-stdin`, `license`, `status`, `interfaces`, `customers add`, `customers`, `invoices`, `pay` (balance 4000 after 1000 on a 5000 invoice), and a 5,382-byte redacted encrypted backup |
+| Paid module unlocked by licence | Same script: a hotspot user is created under the signed licence, the exact operation the Community smoke sees refused with 403 |
+| Licence public key endpoint | `GET /api/v1/license-public-key` returns the 64-hex Ed25519 verifying key; the e2e run configured the agent from it, never from a hand-copied value |
+| Console in a real browser | `web/dist` served by `vite preview` with its `/api` proxy pointed at the agent: login, Overview with live figures, Network, Subscribers, Billing and System all render; zero console errors |
+| Console telemetry feed | The WebSocket feed advanced the Overview sample time from 9:04:13 to 9:04:18 without a reload — live frames, not a reconnect label |
+| Console write path | Disabled `eth1` through the Network page (row became `down · disabled`), then re-enabled it (`up`); both actions hit the agent and re-read state |
+| Console builds | `npm run typecheck` and `npm run build` green, 44 modules, 212.75 kB JS / 15.97 kB CSS in `web/dist` |
 | Host facts | `ENVIRONMENT-REPORT.md`; probed, not assumed |
 | Rust toolchain | `rustc 1.100.1` GNU host; MinGW-w64 16.2.0 at `%USERPROFILE%\.netcore-toolchain\mingw` supplies `dlltool` and the C compiler for `rusqlite` |
 | Node toolchain | `node v26.14.0`, `npm 11.21.3` (portable, no system install) |
-| Git | portable 2.56.1; repository initialised, first commit `8d6e17e`, verified milestone `36e79bf` |
+| Git | portable 2.56.1; repository initialised, first commit `8d6e17e`, later milestones recorded in `git log` |
 
 ## Built and compiled, not yet verified end to end
 
-- `netcore-cli`: compiles and its help surface runs. The commands themselves
-  have not been exercised against a live agent; only `--help` is recorded.
-- Web console: the production bundle builds, but it has not been exercised in
-  a browser against a running agent. The WebSocket telemetry feed has never
-  been observed.
 - Backups: encryption, tamper rejection and dump/restore round-trips pass as
-  unit tests. Restoring a file taken from a real router has not been done.
+  unit tests, and the CLI exports a real encrypted file. Restoring a file
+  taken from a real router has not been done.
 - Linux system adapter: compiled, never executed. Only the mock adapter has
   served requests on this host.
 - Central on PostgreSQL: the SQLite form is smoke-tested; the PostgreSQL
   schema with row-level security has never been applied to a server.
+- Console through nginx: the production bundle was verified behind the Vite
+  preview proxy, which speaks the same `/api` contract. The nginx config in
+  `openwrt/overlay/etc/nginx/nginx.conf` has not been exercised on Linux.
 
 ## Not built
 
@@ -79,17 +84,19 @@ checksum belongs in `dist/`.
 7. A licence is valid only when its Ed25519 signature verifies. Central
    refuses to issue one without a signing key rather than inventing a
    placeholder.
+8. The console reports what the API says. Community shows "signature not
+   required", a mock adapter says "mock"; nothing is labelled active that was
+   not verified.
 
 ## Next
 
-1. Write request-level tests against the agent's mock adapter: licensing gates
-   (unlicensed Community refusal of paid modules, expired licence) and tenant
-   scoping, in the same style as the Central smoke.
-2. Exercise the CLI commands against a live agent, not just `--help`.
-3. Serve `web/dist` through the nginx config and drive the console in a
-   browser; record the WebSocket feed result.
-4. Wire Central to PostgreSQL, apply the RLS schema, and run the same tenant
+1. Wire Central to PostgreSQL, apply the RLS schema, and run the tenant
    isolation tests against it.
-5. Build and boot an image on a Linux runner, then write the result here.
-6. Write the Tauri Windows manager source. Building the installer stays
+2. Run the image workflow on a Linux runner, boot the result, and record the
+   checksum and boot log here.
+3. Serve `web/dist` through the OpenWrt nginx config on Linux and re-check the
+   console there.
+4. Write the Tauri Windows manager source. Building the installer stays
    blocked on this host (no MSVC/WebView2, no elevation).
+5. Add UI-level tests for the paid Billing screens under a licence; the
+   current browser pass ran Community.

@@ -180,3 +180,29 @@ Key: Argon2id over the operator passphrase and the random salt. A full
 backup includes password hashes and must be handled as a secret. The
 redacted export drops `sessions` and replaces `password_hash` and
 `mfa_secret` with `[redacted]`.
+
+## NetCore Central (platform API)
+
+Same base path and error envelope. Central is the platform operator's
+service: platform staff (`platform_owner`, `platform_support`) have no
+business scope, and a business account is pinned to its own `business_id` on
+every query.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/auth/login` | owner or business user |
+| GET | `/dashboard` | platform totals |
+| GET/POST | `/businesses` | ISP tenants |
+| GET/PATCH | `/businesses/:id` | |
+| GET/POST | `/invoices` | platform invoices to a business |
+| POST | `/invoices/:id/payments` | manual methods only; gateway methods 422 |
+| GET/POST | `/plans` | editions and prices |
+| GET/POST | `/licenses` | issue a signed licence |
+| GET | `/licenses/:id` | claims and signature |
+| POST | `/licenses/:id/revoke` | |
+| GET | `/license-public-key` | Ed25519 verifying key, hex; `503` without a signing key |
+| GET/POST | `/releases` | release manifest |
+
+A licence is a claims document plus an Ed25519 signature. The router needs
+only `GET /license-public-key` and the JSON file; it verifies offline and
+never calls Central at boot.

@@ -28,7 +28,32 @@ pub fn routes() -> Router<AppState> {
         .route("/licenses", get(list_licenses).post(issue_license))
         .route("/licenses/:id", get(get_license))
         .route("/licenses/:id/revoke", post(revoke_license))
+        .route("/license-public-key", get(license_public_key))
         .route("/releases", get(list_releases).post(create_release))
+}
+
+/// Public half of the licence signing key.
+///
+/// This is not a secret: routers verify licences offline with it. Exposing it
+/// means a provisioning script can configure a router without reading anything
+/// off the platform host.
+pub async fn license_public_key(
+    State(state): State<AppState>,
+    _user: AuthUser,
+) -> Result<Json<Value>, CentralError> {
+    let guard = state
+        .signing_key
+        .read()
+        .map_err(|_| CentralError::Api(ApiError::internal("signing key lock")))?;
+    let Some(key) = guard.as_ref() else {
+        return Err(CentralError::Api(ApiError::service_unavailable(
+            "this deployment has no licence signing key; set NETCORE_LICENSE_SIGNING_KEY on the platform service",
+        )));
+    };
+    Ok(Json(json!({
+        "algorithm": "ed25519",
+        "public_key": hex::encode(key.verifying_key().to_bytes()),
+    })))
 }
 
 fn parse_edition(s: &str) -> Result<Edition, CentralError> {

@@ -79,6 +79,10 @@ export NETCORE_LICENSE_PUBKEY=<64 hex chars>
 export NETCORE_LICENSE_FILE=/etc/netcore/licence.json
 ```
 
+`netcore-central` publishes the verifying key at
+`GET /api/v1/license-public-key` so provisioning never extracts it from the
+platform host. It is a public key, not a secret.
+
 With neither set the agent runs as Community: every core router function is
 available and paid modules are refused. That is the intended default.
 
@@ -119,6 +123,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central.ps
 
 The signing key in that script exists only for the smoke run. Never reuse it.
 
+To prove the full commercial chain — Central signs, the router verifies
+offline, paid modules unlock, the CLI operates the router — run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-e2e.ps1 `
+  -CentralExe .\target\debug\netcore-central.exe `
+  -AgentExe .\target\debug\netcore-agent.exe `
+  -CliExe .\target\debug\netcore.exe
+```
+
+It starts Central and the agent as separate processes, fetches the verifying
+key from `GET /api/v1/license-public-key`, writes the signed licence to disk,
+and asserts that the agent reports `professional` with the paid modules
+enabled. It then uses the CLI to create a customer, issue and pay an invoice,
+export a backup, and create a hotspot user — the same operation Community
+refuses. Each run uses a fresh temporary directory and smoke-only keys.
+
 ## 5. Run the console
 
 ```bash
@@ -130,6 +151,11 @@ npm run build    # typecheck plus production bundle in web/dist
 
 Serve `web/dist` from the router's web server. The console talks to the agent
 through `/api/v1`; the WebSocket at `/events` carries telemetry.
+
+The production bundle has been driven in a browser against a live mock agent:
+login, all five pages, live WebSocket frames, and an interface disable/enable
+round trip. The nginx config in the OpenWrt overlay has not been exercised on
+a Linux host yet.
 
 ## 6. CLI
 
@@ -144,7 +170,8 @@ through `/api/v1`; the WebSocket at `/events` carries telemetry.
 
 The session token is stored in the user's config directory, not a password.
 `backup` asks for a passphrase of at least 12 characters and writes an
-XChaCha20-Poly1305 encrypted file.
+XChaCha20-Poly1305 encrypted file. `scripts/smoke-e2e.ps1` exercises these
+commands against a live licensed agent.
 
 ## 7. Build a bootable image (Linux only)
 
