@@ -154,8 +154,10 @@ through `/api/v1`; the WebSocket at `/events` carries telemetry.
 
 The production bundle has been driven in a browser against a live mock agent:
 login, all five pages, live WebSocket frames, and an interface disable/enable
-round trip. The nginx config in the OpenWrt overlay has not been exercised on
-a Linux host yet.
+round trip. The same locations and proxy rules were then executed on nginx
+1.30.9: static assets with a 30-day immutable cache, gzip, SPA fallback, the
+`/api` proxy and the WebSocket upgrade all behaved. The OpenWrt package build
+and its `/www/netcore` path have not run on a router yet.
 
 ## 6. CLI
 

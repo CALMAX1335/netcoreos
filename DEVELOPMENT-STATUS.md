@@ -20,6 +20,7 @@ not built, tested, or booted, it says so.
 | Console in a real browser | `web/dist` served by `vite preview` with its `/api` proxy pointed at the agent: login, Overview with live figures, Network, Subscribers, Billing and System all render; zero console errors |
 | Console telemetry feed | The WebSocket feed advanced the Overview sample time from 9:04:13 to 9:04:18 without a reload — live frames, not a reconnect label |
 | Console write path | Disabled `eth1` through the Network page (row became `down · disabled`), then re-enabled it (`up`); both actions hit the agent and re-read state |
+| nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green, 44 modules, 212.75 kB JS / 15.97 kB CSS in `web/dist` |
 | Host facts | `ENVIRONMENT-REPORT.md`; probed, not assumed |
 | Rust toolchain | `rustc 1.100.1` GNU host; MinGW-w64 16.2.0 at `%USERPROFILE%\.netcore-toolchain\mingw` supplies `dlltool` and the C compiler for `rusqlite` |
@@ -35,9 +36,10 @@ not built, tested, or booted, it says so.
   served requests on this host.
 - Central on PostgreSQL: the SQLite form is smoke-tested; the PostgreSQL
   schema with row-level security has never been applied to a server.
-- Console through nginx: the production bundle was verified behind the Vite
-  preview proxy, which speaks the same `/api` contract. The nginx config in
-  `openwrt/overlay/etc/nginx/nginx.conf` has not been exercised on Linux.
+- nginx on OpenWrt: the shipped directives were executed on nginx 1.30.9 for
+  Windows with the same locations and proxy rules. The OpenWrt package build,
+  `user nobody nogroup`, and the `/www/netcore` installation path have not
+  run on a router.
 
 ## Not built
 
@@ -94,9 +96,7 @@ checksum belongs in `dist/`.
    isolation tests against it.
 2. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
-3. Serve `web/dist` through the OpenWrt nginx config on Linux and re-check the
-   console there.
-4. Write the Tauri Windows manager source. Building the installer stays
+3. Write the Tauri Windows manager source. Building the installer stays
    blocked on this host (no MSVC/WebView2, no elevation).
-5. Add UI-level tests for the paid Billing screens under a licence; the
+4. Add UI-level tests for the paid Billing screens under a licence; the
    current browser pass ran Community.
