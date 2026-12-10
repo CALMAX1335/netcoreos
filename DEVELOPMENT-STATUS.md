@@ -21,6 +21,7 @@ not built, tested, or booted, it says so.
 | Console telemetry feed | The WebSocket feed advanced the Overview sample time from 9:04:13 to 9:04:18 without a reload — live frames, not a reconnect label |
 | Console write path | Disabled `eth1` through the Network page (row became `down · disabled`), then re-enabled it (`up`); both actions hit the agent and re-read state |
 | Paid console path | A temporary stack ran Central with a signing key and a fresh agent that loaded the issued Professional licence. Through the browser at `localhost:4173`: Overview reported `professional` with licence `active`, Billing issued invoice `NC-202612-000001` (Ksh 5,000), recorded cash payment `RCP-202612-183039`, and the summary moved today/month/profit to Ksh 5,000 with outstanding Ksh 0 and the invoice marked `paid`. System listed the paid modules (hotspot, billing, radius, pppoe, sms, cloud backup) and `signature active`. Zero console errors on every page. Defect found and fixed: the System adapter row rendered `mockmock` because the badge and the raw value both printed; the row now shows one badge |
+| Paid console regression suite | `web/e2e/paid-console.spec.ts` runs under Playwright against `web/e2e/stack.mjs`, which starts the real Central and agent binaries, has Central sign a Professional licence, has the agent verify it offline, and seeds one customer. The suite logs in, issues an invoice, records a cash payment, asserts the summary, ledger and invoice status, reloads to prove the figures come from the agent, checks the System licence and enabled modules, and fails on any console error. Two consecutive local runs passed in about 37s and 29s; ports 8080, 19092 and 4173 were closed and no node process remained afterwards |
 | nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green, 44 modules, 212.77 kB JS / 15.97 kB CSS in `web/dist` |
 | PostgreSQL schema and RLS | `scripts/test-postgres-rls.ps1` on PostgreSQL 18.1 for Windows: throwaway cluster, schema applied, `netcore_app` (RLS) and `netcore_platform` (`BYPASSRLS`) created. The suite proves tenant A sees only its own business, invoice, payment, user, session, licence and audit rows; cannot read or update B's invoice by id; cannot insert a row for B; duplicate idempotency keys are refused inside one business but allowed across two; a licence cannot attach to another business's subscription; a second active licence is refused; a payment cannot reference another business's invoice; an unscoped app session sees nothing; the platform role sees every tenant. Rolled back, so no residue |
@@ -40,6 +41,9 @@ not built, tested, or booted, it says so.
   applies the schema and runs the RLS suite against a `postgres:18` service.
   It has not executed on a runner yet; the local Windows run is the evidence
   above.
+- Console CI job: the `console` job builds the services and runs the
+  Playwright suite on Ubuntu. It has not executed on a runner; the two local
+  Windows runs are the evidence above.
 - nginx on OpenWrt: the shipped directives were executed on nginx 1.30.9 for
   Windows with the same locations and proxy rules. The OpenWrt package build,
   `user nobody nogroup`, and the `/www/netcore` installation path have not
@@ -107,6 +111,6 @@ checksum belongs in `dist/`.
    checksum and boot log here.
 3. Write the Tauri Windows manager source. Building the installer stays
    blocked on this host (no MSVC/WebView2, no elevation).
-4. Automate the paid console pass (Playwright against a seeded licensed
-   stack) so the licence-gated screens are regression-tested, not only
-   exercised by hand.
+4. Run the `console` CI job on a Linux runner and record its first green
+   result. No remote is configured here, so the job is written and not yet
+   executed.

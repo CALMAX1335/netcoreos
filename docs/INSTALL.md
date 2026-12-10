@@ -171,6 +171,28 @@ round trip. The same locations and proxy rules were then executed on nginx
 `/api` proxy and the WebSocket upgrade all behaved. The OpenWrt package build
 and its `/www/netcore` path have not run on a router yet.
 
+### Paid console regression suite
+
+The licence-gated path has an automated browser test. It starts the real
+Central and agent binaries, has Central sign a Professional licence, has the
+agent verify it offline, seeds a customer, then issues an invoice, records a
+payment, reloads to prove persistence, and checks the System page. Build the
+workspace first, point the suite at the binaries, and run it:
+
+```powershell
+cd web
+npm ci
+npx playwright install chromium
+$env:NETCORE_CENTRAL_EXE = "D:\netcore-target\debug\netcore-central.exe"
+$env:NETCORE_AGENT_EXE = "D:\netcore-target\debug\netcore-agent.exe"
+npm run e2e:paid
+```
+
+The harness uses ports 8080 (agent), 19092 (Central) and 4173 (preview); it
+refuses to start if one is already listening. Test-only keys and passwords are
+generated inside a temporary directory and never reused. The `console` job in
+`.github/workflows/ci.yml` runs the same suite on Ubuntu.
+
 ## 6. CLI
 
 ```bash

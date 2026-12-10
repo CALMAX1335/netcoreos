@@ -9,6 +9,11 @@ dist/
 .vite/
 *.tsbuildinfo
 
+# Console end-to-end
+web/e2e/.state.json
+web/test-results/
+web/playwright-report/
+
 # Tauri
 src-tauri/target/
 src-tauri/gen/

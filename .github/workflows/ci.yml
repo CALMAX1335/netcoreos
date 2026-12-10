@@ -91,3 +91,32 @@ jobs:
         run: |
           psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
             -f database/tests/postgres_rls.sql
+
+  console:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend -> target
+      - name: Build services
+        working-directory: backend
+        run: cargo build --workspace
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install console dependencies
+        working-directory: web
+        run: npm ci
+      - name: Install Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Paid console end-to-end
+        working-directory: web
+        env:
+          NETCORE_CENTRAL_EXE: ${{ github.workspace }}/backend/target/debug/netcore-central
+          NETCORE_AGENT_EXE: ${{ github.workspace }}/backend/target/debug/netcore-agent
+        run: npm run e2e:paid
