@@ -22,6 +22,7 @@ not built, tested, or booted, it says so.
 | Console write path | Disabled `eth1` through the Network page (row became `down · disabled`), then re-enabled it (`up`); both actions hit the agent and re-read state |
 | nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green, 44 modules, 212.75 kB JS / 15.97 kB CSS in `web/dist` |
+| PostgreSQL schema and RLS | `scripts/test-postgres-rls.ps1` on PostgreSQL 18.1 for Windows: throwaway cluster, schema applied, `netcore_app` (RLS) and `netcore_platform` (`BYPASSRLS`) created. The suite proves tenant A sees only its own business, invoice, payment, user, session, licence and audit rows; cannot read or update B's invoice by id; cannot insert a row for B; duplicate idempotency keys are refused inside one business but allowed across two; a licence cannot attach to another business's subscription; a second active licence is refused; a payment cannot reference another business's invoice; an unscoped app session sees nothing; the platform role sees every tenant. Rolled back, so no residue |
 | Host facts | `ENVIRONMENT-REPORT.md`; probed, not assumed |
 | Rust toolchain | `rustc 1.100.1` GNU host; MinGW-w64 16.2.0 at `%USERPROFILE%\.netcore-toolchain\mingw` supplies `dlltool` and the C compiler for `rusqlite` |
 | Node toolchain | `node v26.14.0`, `npm 11.21.3` (portable, no system install) |
@@ -34,8 +35,10 @@ not built, tested, or booted, it says so.
   taken from a real router has not been done.
 - Linux system adapter: compiled, never executed. Only the mock adapter has
   served requests on this host.
-- Central on PostgreSQL: the SQLite form is smoke-tested; the PostgreSQL
-  schema with row-level security has never been applied to a server.
+- PostgreSQL CI job: `.github/workflows/ci.yml` has a `postgres` job that
+  applies the schema and runs the RLS suite against a `postgres:18` service.
+  It has not executed on a runner yet; the local Windows run is the evidence
+  above.
 - nginx on OpenWrt: the shipped directives were executed on nginx 1.30.9 for
   Windows with the same locations and proxy rules. The OpenWrt package build,
   `user nobody nogroup`, and the `/www/netcore` installation path have not
@@ -47,10 +50,12 @@ not built, tested, or booted, it says so.
   workflow are written; neither has run.
 - Windows manager (Tauri): source not yet written; the local installer build
   is blocked on the host (see below).
-- `netcore-central` applies the SQLite schema. A PostgreSQL schema with
-  row-level security is written (`database/migrations/central/0001_init.postgres.sql`)
-  but the binary is not wired to PostgreSQL; it must not be described as
-  Postgres-backed until that lands and is tested.
+- `netcore-central` applies the SQLite schema and speaks only SQLite. The
+  PostgreSQL schema with row-level security is written
+  (`database/migrations/central/0001_init.postgres.sql`) and its isolation
+  suite passes on PostgreSQL 18.1, but the binary is not wired to PostgreSQL;
+  it must not be described as Postgres-backed until that lands and is tested
+  through the service.
 - Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
@@ -80,7 +85,9 @@ checksum belongs in `dist/`.
    functions, including when a licence expires.
 5. Tenant data is scoped by `tenant_id` (router) or `business_id` (Central)
    in every query, not only in the UI. A business session that names another
-   business's invoice gets 404, not a payment.
+   business's invoice gets 404, not a payment. The PostgreSQL target adds
+   row-level security as a second line; the suite proves an unscoped session
+   sees zero rows and a scoped session cannot write outside its tenant.
 6. Backups are encrypted with Argon2id-derived XChaCha20-Poly1305 keys. There
    is no unencrypted export that contains password hashes.
 7. A licence is valid only when its Ed25519 signature verifies. Central
@@ -92,8 +99,9 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Wire Central to PostgreSQL, apply the RLS schema, and run the tenant
-   isolation tests against it.
+1. Wire Central to PostgreSQL using the verified schema: a per-request
+   `SET LOCAL netcore.business_id` from the authenticated session, then run
+   the isolation suite through the service, not only through psql.
 2. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
 3. Write the Tauri Windows manager source. Building the installer stays

@@ -71,9 +71,9 @@ DHCP, DNS or firewall operation.
 
 Central uses SQLite in development and in the shipped schema. A PostgreSQL
 schema with row-level security is written
-(`database/migrations/central/0001_init.postgres.sql`), but the service is not
-wired to it. Do not call Central Postgres-backed until that work lands and is
-tested.
+(`database/migrations/central/0001_init.postgres.sql`); its isolation suite
+passes on PostgreSQL 18.1, but the service is not wired to it. Do not call
+Central Postgres-backed until that work lands and is tested.
 
 ## 4. Licensing
 
@@ -110,8 +110,13 @@ Every business-scoped row carries `business_id`. Enforcement as built:
 4. **Tests** — unit tests in `netcore-central/src/state.rs` assert the scope
    matrix and that a business role cannot pass a platform permission.
 
-The PostgreSQL schema carries the same isolation as RLS policies, for when the
-service is migrated. It is not active today.
+The PostgreSQL schema carries the same isolation as row-level security:
+`netcore_app` is scoped by `current_setting('netcore.business_id')`,
+`netcore_platform` holds `BYPASSRLS`, and an unscoped session sees zero rows.
+`scripts/test-postgres-rls.ps1` proves the policies on PostgreSQL 18.1,
+including blocked cross-tenant writes and composite foreign keys. The service
+still runs on SQLite; the Postgres path is the deployment target, not the
+current binary.
 
 ## 6. Payments
 

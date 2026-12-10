@@ -107,8 +107,20 @@ On first start Central creates an `owner` account. Set
 `NETCORE_CENTRAL_ADMIN_PASSWORD` to choose the password, or read the generated
 one from the console. Change it after signing in.
 
-The development build applies the SQLite schema. The PostgreSQL schema is not
-wired; do not run this against Postgres and call it supported.
+The development build applies the SQLite schema and speaks only SQLite. The
+PostgreSQL deployment schema and its row-level security are proven separately:
+`scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies
+`database/migrations/central/0001_init.postgres.sql`, creates the two service
+roles, and asserts tenant isolation. It needs the PostgreSQL binaries and
+leaves no database behind:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rls.ps1 `
+  -PgBin C:\path\to\pgsql\bin
+```
+
+The service is not wired to PostgreSQL yet; do not run Central against Postgres
+and call it supported.
 
 To check Central's HTTP flow end to end, run the smoke test. It starts a
 throwaway instance on port 19090 with a deterministic signing key, creates a

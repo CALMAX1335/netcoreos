@@ -61,3 +61,33 @@ jobs:
         run: |
           sqlite3 /tmp/central.db < database/migrations/central/0001_init.sql
           sqlite3 /tmp/central.db "PRAGMA foreign_key_check;"
+
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: netcore_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply schema and roles
+        run: |
+          psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
+            -f database/migrations/central/0001_init.postgres.sql
+          psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
+            -f database/tests/postgres_bootstrap.sql
+      - name: Row-level security suite
+        run: |
+          psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
+            -f database/tests/postgres_rls.sql
