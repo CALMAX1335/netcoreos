@@ -181,7 +181,9 @@ export default function System() {
                 <Row label="Version">{me.version}</Row>
                 <Row label="System adapter">
                   <Badge value={me.system === "linux" ? "active" : "mock"} />
-                  <span className="ml-2 text-xs text-muted">{me.system}</span>
+                  {me.system !== "mock" && (
+                    <span className="ml-2 text-xs text-muted">{me.system}</span>
+                  )}
                 </Row>
                 <Row label="Signed in as">{me.user.username}</Row>
                 <Row label="Role">{me.user.role.replace(/_/g, " ")}</Row>
