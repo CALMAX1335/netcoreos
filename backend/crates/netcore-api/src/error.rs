@@ -139,12 +139,48 @@ impl From<rusqlite::Error> for ApiError {
 }
 
 /// Consistent pagination for list endpoints.
+///
+/// The fields accept both JSON numbers and query-string values. Query strings
+/// arrive as text, and `#[serde(flatten)]` routes them through a content
+/// buffer that cannot coerce `"200"` into an integer on its own. Without
+/// these deserializers every `?limit=` request failed with HTTP 400.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct Page {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "int_or_string")]
     pub offset: i64,
-    #[serde(default = "default_limit")]
+    #[serde(default = "default_limit", deserialize_with = "int_or_string")]
     pub limit: i64,
+}
+
+fn int_or_string<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, Visitor};
+
+    struct IntVisitor;
+
+    impl<'de> Visitor<'de> for IntVisitor {
+        type Value = i64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an integer or a string containing one")
+        }
+
+        fn visit_i64<E: de::Error>(self, value: i64) -> Result<i64, E> {
+            Ok(value)
+        }
+
+        fn visit_u64<E: de::Error>(self, value: u64) -> Result<i64, E> {
+            i64::try_from(value).map_err(|_| E::custom("integer out of range"))
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<i64, E> {
+            value.trim().parse::<i64>().map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(IntVisitor)
 }
 
 fn default_limit() -> i64 {
@@ -154,5 +190,43 @@ fn default_limit() -> i64 {
 impl Page {
     pub fn bounded(self) -> (i64, i64) {
         (self.offset.max(0), self.limit.clamp(1, 200))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Page;
+
+    /// Mirrors how the Central list routes receive pagination: a flattened
+    /// `Page` beside another filter. This failed with HTTP 400 before the
+    /// integer visitor was added.
+    #[derive(serde::Deserialize)]
+    struct Flattened {
+        status: Option<String>,
+        #[serde(flatten)]
+        page: Page,
+    }
+
+    #[test]
+    fn page_accepts_query_string_integers() {
+        let q: Flattened = serde_urlencoded::from_str("limit=200&offset=20&status=active").unwrap();
+        assert_eq!(q.page.limit, 200);
+        assert_eq!(q.page.offset, 20);
+        assert_eq!(q.status.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn page_keeps_defaults_when_omitted() {
+        let q: Flattened = serde_urlencoded::from_str("status=active").unwrap();
+        assert_eq!(q.page.limit, 50);
+        assert_eq!(q.page.offset, 0);
+    }
+
+    #[test]
+    fn bounded_clamps_to_the_public_range() {
+        let page: Flattened = serde_urlencoded::from_str("limit=9999&offset=-5").unwrap();
+        assert_eq!(page.page.bounded(), (0, 200));
+        let page: Flattened = serde_urlencoded::from_str("limit=0").unwrap();
+        assert_eq!(page.page.bounded(), (0, 1));
     }
 }

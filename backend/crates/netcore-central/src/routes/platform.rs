@@ -5,7 +5,7 @@
 //! read another business, whatever the query string says.
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use netcore_api::auth::AuthUser;
@@ -27,7 +27,7 @@ pub fn routes() -> Router<AppState> {
         .route("/routers", get(list_routers))
         .route("/audit", get(list_audit))
         .route("/support/tickets", get(list_tickets).post(create_ticket))
-        .route("/support/tickets/:id", patch(patch_ticket))
+        .route("/support/tickets/:id", get(get_ticket).patch(patch_ticket))
         .route("/settings", get(get_settings).put(put_settings))
 }
 
@@ -347,9 +347,10 @@ pub async fn get_business(
 
     let license = state.db.with_conn(|c| {
         c.query_row(
-            "SELECT id, plan_id, edition, status, issued_at, expires_at
-                 FROM licenses WHERE business_id = ?1 AND status = 'active'
-                 ORDER BY issued_at DESC LIMIT 1",
+            "SELECT l.id, l.plan_id, p.edition, l.status, l.issued_at, l.expires_at
+                 FROM licenses l JOIN subscription_plans p ON p.id = l.plan_id
+                 WHERE l.business_id = ?1 AND l.status = 'active'
+                 ORDER BY l.issued_at DESC LIMIT 1",
             [&id],
             |r| {
                 Ok(json!({
@@ -702,6 +703,50 @@ pub async fn create_ticket(
 #[derive(Deserialize)]
 pub struct TicketPatch {
     status: String,
+}
+
+/// One ticket with its body. The list stays compact; the body is only read
+/// when an operator opens the ticket.
+pub async fn get_ticket(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, CentralError> {
+    state.require(&user, Permission::ViewMonitoring)?;
+    let row = state.db.with_conn(|c| {
+        c.query_row(
+            "SELECT t.id, t.business_id, b.name, t.subject, t.body, t.status,
+                    t.created_by, t.created_at, t.updated_at
+             FROM support_tickets t JOIN businesses b ON b.id = t.business_id
+             WHERE t.id = ?1",
+            [&id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(1)?,
+                    json!({
+                        "id": r.get::<_, String>(0)?,
+                        "business_id": r.get::<_, String>(1)?,
+                        "business_name": r.get::<_, String>(2)?,
+                        "subject": r.get::<_, String>(3)?,
+                        "body": r.get::<_, String>(4)?,
+                        "status": r.get::<_, String>(5)?,
+                        "created_by": r.get::<_, String>(6)?,
+                        "created_at": r.get::<_, String>(7)?,
+                        "updated_at": r.get::<_, String>(8)?,
+                    }),
+                ))
+            },
+        )
+    });
+    let (business_id, ticket) = match row {
+        Ok(v) => v,
+        Err(netcore_api::db::DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
+            return Err(CentralError::Api(ApiError::not_found("ticket not found")))
+        }
+        Err(e) => return Err(CentralError::from(e)),
+    };
+    state.assert_in_scope(&user, &business_id)?;
+    Ok(Json(json!({ "ticket": ticket })))
 }
 
 pub async fn patch_ticket(

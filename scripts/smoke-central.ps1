@@ -6,7 +6,9 @@
 #   owner login -> plan -> two businesses -> invoice -> manual payment
 #   -> idempotent replay -> overpayment refusal -> gateway-method refusal
 #   -> second business tries to read and pay the first business's invoice
-#   -> licence issuance
+#   -> licence issuance -> public key -> business detail -> dashboard
+#   -> settings round-trip -> support ticket body and resolution
+#   -> second business tries to read the first business's ticket
 #
 # The cross-tenant checks are the point: they prove the scope filter in the
 # service, not in a UI. Every assertion is made against a response; nothing is
@@ -181,6 +183,7 @@ try {
     Expect-Status { Call-Api POST "/invoices/$($invoice.id)/payments" @{
         amount_cents = 100; method = "cash"; idempotency_key = "smoke-cross-tenant-0001"
     } $tokenB } 404 "cross-tenant payment"
+    Expect-Status { Call-Api GET "/support/tickets/$($ticket.id)" $null $tokenB } 404 "cross-tenant ticket read"
 
     $listB = Call-Api GET "/invoices" $null $tokenB
     if ($listB.invoices.Count -ne 0) { throw "business B sees $($listB.invoices.Count) invoices, expected 0" }
@@ -193,6 +196,53 @@ try {
     if (-not $sig -or $sig.Length -ne 128) { throw "licence signature is not 64 bytes of hex" }
     if ($license.license.claims.business_id -ne $bizA.id) { throw "licence claims carry the wrong business" }
     "licence issued          ok  id=$($license.license.id) edition=$($license.license.claims.edition) sig=64B"
+
+    $pub = Call-Api GET "/license-public-key" $null $owner
+    if ($pub.algorithm -ne "ed25519" -or $pub.public_key -notmatch '^[0-9a-f]{64}$') {
+        throw "license-public-key did not return ed25519 and 64 hex characters"
+    }
+    "public key              ok  ed25519 64 hex"
+
+    # Regression: the business detail query joined licences to plans for the
+    # edition, but an earlier version selected `edition` from licences and
+    # answered 500 on every licensed business.
+    $detail = Call-Api GET "/businesses/$($bizA.id)" $null $owner
+    if ($detail.business.name -ne "Smoke ISP A") { throw "business detail returned the wrong business" }
+    if ($detail.license.edition -ne "professional") {
+        throw "business detail licence edition is '$($detail.license.edition)', expected professional"
+    }
+    if ($detail.subscriptions.Count -ne 1) {
+        throw "business detail has $($detail.subscriptions.Count) subscriptions, expected 1"
+    }
+    if ($detail.routers.Count -ne 0) { throw "business detail invented routers" }
+    "business detail         ok  licence=$($detail.license.edition) subscriptions=$($detail.subscriptions.Count)"
+
+    $dash = Call-Api GET "/dashboard" $null $owner
+    if ($dash.businesses -ne 2) { throw "dashboard businesses=$($dash.businesses), expected 2" }
+    if ($dash.active_subscriptions -ne 1) {
+        throw "dashboard active_subscriptions=$($dash.active_subscriptions), expected 1"
+    }
+    if ($dash.mrr_cents -ne 250000) { throw "dashboard mrr_cents=$($dash.mrr_cents), expected 250000" }
+    if ($dash.outstanding_cents -ne 4000) {
+        throw "dashboard outstanding_cents=$($dash.outstanding_cents), expected 4000"
+    }
+    "dashboard               ok  mrr=250000 outstanding=4000"
+
+    $null = Call-Api PUT "/settings" @{ settings = @{ smoke_key = "smoke-value" } } $owner
+    $stored = Call-Api GET "/settings" $null $owner
+    $smokeSetting = $stored.settings | Where-Object { $_.key -eq "smoke_key" }
+    if ($smokeSetting.value -ne "smoke-value") { throw "settings round-trip lost the value" }
+    "settings                ok  round-trip"
+
+    $ticket = Call-Api POST "/support/tickets" @{
+        business_id = $bizA.id; subject = "Smoke ticket"; body = "Router down since 08:10"
+    } $owner
+    $ticketDetail = Call-Api GET "/support/tickets/$($ticket.id)" $null $owner
+    if ($ticketDetail.ticket.body -ne "Router down since 08:10") {
+        throw "ticket detail did not return the body"
+    }
+    $null = Call-Api PATCH "/support/tickets/$($ticket.id)" @{ status = "resolved" } $owner
+    "support ticket          ok  body read, status resolved"
 }
 catch {
     $failed = $true

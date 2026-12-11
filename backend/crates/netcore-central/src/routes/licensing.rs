@@ -620,11 +620,18 @@ pub async fn issue_license(
         None,
     );
 
+    // Same shape as GET /licenses/:id so the console can render the issued
+    // licence without a second round trip. Keep the two in step.
     Ok(Json(json!({
         "license": {
             "id": license_row_id,
+            "business_id": business_id,
+            "plan_id": req.plan_id,
             "claims": signed.claims,
             "signature": signed.signature,
+            "issued_at": created,
+            "expires_at": claims.expires_at.map(|e| e.to_rfc3339()),
+            "status": "active",
         }
     })))
 }

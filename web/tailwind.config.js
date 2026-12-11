@@ -1,6 +1,6 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  content: ["./index.html", "./src/**/*.{ts,tsx}"],
+  content: ["./index.html", "./central.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
       colors: {

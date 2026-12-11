@@ -5,7 +5,9 @@ import { defineConfig } from "@playwright/test";
 // proxy shape the router image uses. No mocked API, no seeded browser state.
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: "**/*.spec.ts",
+  // The Central platform suite has its own harness and config; keep this
+  // default suite to the router console so `e2e:paid` never sweeps it in.
+  testMatch: "paid-console.spec.ts",
   fullyParallel: false,
   workers: 1,
   timeout: 90_000,

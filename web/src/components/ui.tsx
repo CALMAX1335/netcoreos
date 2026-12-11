@@ -116,21 +116,35 @@ const badgeTone: Record<string, string> = {
   active: "bg-success/10 text-success",
   paid: "bg-success/10 text-success",
   confirmed: "bg-success/10 text-success",
+  resolved: "bg-success/10 text-success",
+  in_grace: "bg-warning/10 text-[#9A6B00]",
   up: "bg-success/10 text-success",
   grace: "bg-warning/10 text-[#9A6B00]",
   pending: "bg-warning/10 text-[#9A6B00]",
+  open: "bg-warning/10 text-[#9A6B00]",
+  pending_verification: "bg-warning/10 text-[#9A6B00]",
   partially_paid: "bg-warning/10 text-[#9A6B00]",
   overdue: "bg-danger/10 text-danger",
   invalid: "bg-danger/10 text-danger",
   suspended: "bg-danger/10 text-danger",
   expired: "bg-danger/10 text-danger",
+  revoked: "bg-danger/10 text-danger",
   down: "bg-danger/10 text-danger",
   cancelled: "bg-muted/10 text-muted",
+  closed: "bg-muted/10 text-muted",
+  void: "bg-muted/10 text-muted",
   draft: "bg-muted/10 text-muted",
   unused: "bg-electric/10 text-electric",
+  issued: "bg-electric/10 text-electric",
+  professional: "bg-electric/10 text-electric",
+  enterprise: "bg-navy/10 text-navy",
+  community: "bg-muted/10 text-muted",
+  platform_owner: "bg-cyan/10 text-[#00758A]",
+  platform_support: "bg-cyan/10 text-[#00758A]",
 };
 
-export function Badge({ value }: { value: string }) {
+export function Badge({ value }: { value: string | null | undefined }) {
+  if (!value) return null;
   const tone = badgeTone[value] ?? "bg-muted/10 text-muted";
   return (
     <span

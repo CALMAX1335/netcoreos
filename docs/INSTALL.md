@@ -194,6 +194,32 @@ refuses to start if one is already listening. Test-only keys and passwords are
 generated inside a temporary directory and never reused. The `console` job in
 `.github/workflows/ci.yml` runs the same suite on Ubuntu.
 
+### Central platform console
+
+Central serves a separate console for the platform operator: sign-in,
+Overview, Businesses, Plans, Licences, Billing, Payments, Routers, Support,
+Users, Audit and Settings. It is a second Vite entry (`central.html`) built
+from the same design system; the router console stays at `index.html`. It asks
+for the Central service address at sign-in because Central runs on a different
+host from the router, and stores that address in the browser only.
+
+```powershell
+cd web
+npm ci
+npx playwright install chromium
+$env:NETCORE_CENTRAL_EXE = "D:\netcore-target\debug\netcore-central.exe"
+npm run e2e:central
+```
+
+The suite starts a real `netcore-central` on port 19094, serves the built
+console on 4174, and drives the full operator flow through the form: onboard a
+business, create a Professional plan, issue and download a signed licence
+(asserting the 128-hex signature and offline claims), invoice Ksh 5,000,
+record a manual payment to zero balance, read and resolve a support ticket,
+create a business admin, persist a setting across a reload, and find the
+matching audit entries. It fails on any console error. The CI `console` job
+runs it after the paid router suite.
+
 ## 6. CLI
 
 ```bash

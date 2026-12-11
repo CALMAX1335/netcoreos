@@ -120,3 +120,8 @@ jobs:
           NETCORE_CENTRAL_EXE: ${{ github.workspace }}/backend/target/debug/netcore-central
           NETCORE_AGENT_EXE: ${{ github.workspace }}/backend/target/debug/netcore-agent
         run: npm run e2e:paid
+      - name: Central console end-to-end
+        working-directory: web
+        env:
+          NETCORE_CENTRAL_EXE: ${{ github.workspace }}/backend/target/debug/netcore-central
+        run: npm run e2e:central

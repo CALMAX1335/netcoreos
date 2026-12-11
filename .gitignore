@@ -11,6 +11,7 @@ dist/
 
 # Console end-to-end
 web/e2e/.state.json
+web/e2e/.central-state.json
 web/test-results/
 web/playwright-report/
 

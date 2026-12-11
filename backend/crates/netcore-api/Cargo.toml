@@ -24,3 +24,6 @@ tracing.workspace = true
 axum.workspace = true
 tokio.workspace = true
 async-trait = "0.1"
+
+[dev-dependencies]
+serde_urlencoded = "0.7"
