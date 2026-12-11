@@ -15,7 +15,6 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::db::Db;
 use crate::error::ApiError;
 use crate::Config;
 
@@ -132,10 +131,31 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// A session row as authentication needs it. Backend-neutral so the same
+/// extractor can serve the SQLite agent and a Postgres-backed Central.
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub id: String,
+    pub user_id: String,
+    pub expires_at: i64,
+    pub revoked: bool,
+}
+
+/// The live account row. Read on every request so a role change or
+/// deactivation applies immediately rather than at token expiry.
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    pub username: String,
+    pub role: String,
+    pub active: bool,
+}
+
 pub trait AuthStore {
-    fn db(&self) -> &Db;
     fn issuer(&self) -> &TokenIssuer;
-    fn tenant(&self) -> &str;
+    /// Resolve a session by the hash of the bearer token it was issued for.
+    fn session_by_token_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>, ApiError>;
+    /// Read the account row for `user_id`, or `None` if it no longer exists.
+    fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, ApiError>;
 }
 
 #[derive(Debug, Clone)]
@@ -174,48 +194,33 @@ pub fn authenticate(
     let token =
         bearer_token(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
     let claims = store.issuer().verify(&token, now)?;
-    let db = store.db();
-    let conn = db.lock().map_err(|_| ApiError::internal("database lock"))?;
     let token_hash = hash_token(&token);
-    let session: Option<(String, String, i64, i64)> = conn
-        .query_row(
-            "SELECT id, user_id, expires_at, revoked FROM sessions WHERE token_hash = ?1",
-            [&token_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
-    let Some((session_id, user_id, expires_at, revoked)) = session else {
+    let Some(session) = store.session_by_token_hash(&token_hash)? else {
         return Err(ApiError::unauthorized("session not found"));
     };
-    if revoked != 0 {
+    if session.revoked {
         return Err(ApiError::unauthorized("session revoked"));
     }
-    if expires_at <= now.timestamp() {
+    if session.expires_at <= now.timestamp() {
         return Err(ApiError::unauthorized("session expired"));
     }
-    if user_id != claims.sub {
+    if session.user_id != claims.sub {
         return Err(ApiError::unauthorized("session/user mismatch"));
     }
-    let user: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT username, role, active FROM users WHERE id = ?1",
-            [&user_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .ok();
-    let Some((username, role_str, active)) = user else {
+    let Some(user) = store.user_by_id(&session.user_id)? else {
         return Err(ApiError::unauthorized("user not found"));
     };
-    if active != 1 {
+    if !user.active {
         return Err(ApiError::forbidden("account disabled"));
     }
-    let role = role_from_str(&role_str).ok_or_else(|| ApiError::internal("invalid stored role"))?;
+    let role =
+        role_from_str(&user.role).ok_or_else(|| ApiError::internal("invalid stored role"))?;
     Ok(AuthUser {
-        user_id,
-        username,
+        user_id: session.user_id,
+        username: user.username,
         role,
         tenant_id: claims.tenant,
-        session_id,
+        session_id: session.id,
     })
 }
 
@@ -463,5 +468,112 @@ mod tests {
         assert!(l.check("5.6.7.8").is_ok());
         l.success("1.2.3.4");
         assert!(l.check("1.2.3.4").is_ok());
+    }
+
+    /// Backend-neutral store: proves the extractor's checks live in
+    /// `authenticate`, not in SQL that only one backend runs.
+    struct FakeStore {
+        issuer: TokenIssuer,
+        session: Option<SessionRecord>,
+        user: Option<UserRecord>,
+    }
+
+    impl AuthStore for FakeStore {
+        fn issuer(&self) -> &TokenIssuer {
+            &self.issuer
+        }
+
+        fn session_by_token_hash(&self, _hash: &str) -> Result<Option<SessionRecord>, ApiError> {
+            Ok(self.session.clone())
+        }
+
+        fn user_by_id(&self, _id: &str) -> Result<Option<UserRecord>, ApiError> {
+            Ok(self.user.clone())
+        }
+    }
+
+    struct FakeSession {
+        store: FakeStore,
+        token: String,
+        headers: HeaderMap,
+    }
+
+    fn fake_session() -> FakeSession {
+        let issuer = issuer();
+        let now = now();
+        let (token, claims) = issuer.issue(
+            "u1",
+            "admin",
+            netcore_core::rbac::Role::BusinessOwner,
+            "biz-1",
+            now,
+        );
+        let store = FakeStore {
+            issuer,
+            session: Some(SessionRecord {
+                id: claims.sid.clone(),
+                user_id: "u1".into(),
+                expires_at: now.timestamp() + 60,
+                revoked: false,
+            }),
+            user: Some(UserRecord {
+                username: "admin".into(),
+                role: "business_owner".into(),
+                active: true,
+            }),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header value"),
+        );
+        FakeSession {
+            store,
+            token,
+            headers,
+        }
+    }
+
+    #[test]
+    fn authenticate_accepts_a_live_session() {
+        let f = fake_session();
+        let user = authenticate(&f.headers, &f.store, now()).expect("live session");
+        assert_eq!(user.user_id, "u1");
+        assert_eq!(user.tenant_id, "biz-1");
+        assert_eq!(user.role, netcore_core::rbac::Role::BusinessOwner);
+        assert!(!f.token.is_empty());
+    }
+
+    #[test]
+    fn authenticate_rejects_a_revoked_session() {
+        let mut f = fake_session();
+        f.store.session.as_mut().unwrap().revoked = true;
+        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn authenticate_rejects_an_expired_session() {
+        let mut f = fake_session();
+        f.store.session.as_mut().unwrap().expires_at = now().timestamp() - 1;
+        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn authenticate_rejects_a_disabled_account() {
+        let mut f = fake_session();
+        f.store.user.as_mut().unwrap().active = false;
+        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn authenticate_rereads_the_stored_role() {
+        let mut f = fake_session();
+        f.store.user.as_mut().unwrap().role = "read_only".into();
+        let user = authenticate(&f.headers, &f.store, now()).expect("live session");
+        // The token says business_owner; the stored row wins immediately.
+        assert_eq!(user.role, netcore_core::rbac::Role::ReadOnly);
     }
 }

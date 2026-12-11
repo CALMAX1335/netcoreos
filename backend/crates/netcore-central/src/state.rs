@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use axum::extract::FromRef;
 use chrono::Utc;
-use netcore_api::auth::{AuthStore, LoginLimiter, TokenIssuer};
+use netcore_api::auth::{AuthStore, LoginLimiter, SessionRecord, TokenIssuer, UserRecord};
 use netcore_api::Db;
 use netcore_core::rbac::Permission;
 
@@ -23,14 +23,58 @@ pub struct AppState {
 }
 
 impl AuthStore for AppState {
-    fn db(&self) -> &Db {
-        &self.db
-    }
     fn issuer(&self) -> &TokenIssuer {
         &self.issuer
     }
-    fn tenant(&self) -> &str {
-        "platform"
+
+    fn session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, netcore_api::ApiError> {
+        self.db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT id, user_id, expires_at, revoked FROM sessions WHERE token_hash = ?1",
+                    [token_hash],
+                    |r| {
+                        Ok(SessionRecord {
+                            id: r.get(0)?,
+                            user_id: r.get(1)?,
+                            expires_at: r.get(2)?,
+                            revoked: r.get::<_, i64>(3)? != 0,
+                        })
+                    },
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+            })
+            .map_err(netcore_api::ApiError::from)
+    }
+
+    fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, netcore_api::ApiError> {
+        self.db
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT username, role, active FROM users WHERE id = ?1",
+                    [user_id],
+                    |r| {
+                        Ok(UserRecord {
+                            username: r.get(0)?,
+                            role: r.get(1)?,
+                            active: r.get::<_, i64>(2)? != 0,
+                        })
+                    },
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })
+            })
+            .map_err(netcore_api::ApiError::from)
     }
 }
 

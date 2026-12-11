@@ -8,7 +8,7 @@ not built, tested, or booted, it says so.
 | Area | Evidence |
 | --- | --- |
 | Rust workspace builds | `cargo build --workspace` finished; `netcore-agent.exe`, `netcore-central.exe`, `netcore.exe` produced |
-| Unit tests | `cargo test --workspace` — 61 passed, 0 failed: 42 core, 10 api, 5 agent, 4 central |
+| Unit tests | `cargo test --workspace` — 66 passed, 0 failed: 42 core, 15 api, 5 agent, 4 central |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
@@ -24,6 +24,7 @@ not built, tested, or booted, it says so.
 | Paid console regression suite | `web/e2e/paid-console.spec.ts` runs under Playwright against `web/e2e/stack.mjs`, which starts the real Central and agent binaries, has Central sign a Professional licence, has the agent verify it offline, and seeds one customer. The suite logs in, creates a PPPoE package, issues a manual invoice and pays it, attaches the package to the customer, invoices the subscription, pays that invoice and confirms the subscription becomes active, reloads to prove the figures come from the agent, checks the System licence and enabled modules, and fails on any console error. Local runs pass in 30-50s; ports 8080, 19092 and 4173 are closed and no node process remains afterwards |
 | nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green: 63 modules, two HTML entries (`index.html`, `central.html`), `main` 45.96 kB, `central` 57.72 kB, shared vendor 172.14 kB, CSS 16.93 kB (gzip 11.64 / 14.34 / 56.23 / 4.14 kB) |
+| Auth seam for the Postgres port | `netcore_api::auth::AuthStore` now asks for a session row and a user row (`SessionRecord` / `UserRecord`, booleans already converted) instead of handing out `&Db`; `authenticate()` and the `AuthUser` extractor contain no SQL. Five new unit tests drive the extractor with a fake store: live session accepted, revoked 401, expired 401, disabled 403, and a changed stored role applied immediately over the token. Agent and Central both implement the trait against SQLite today |
 | Central platform console | `web/central.html` is a second Vite entry over the same design system: sign-in (Central address, username, password), Overview, Businesses, BusinessDetail, Plans, Licences, Billing, Payments, Routers, Support, Users, Audit, Settings. `npm run e2e:central` runs Playwright against the real `netcore-central` binary (ports 19094/4174) and the built console. It signs in through the form, onboards a business, creates a Professional plan, issues and downloads a signed licence (asserts a 128-hex signature and the offline claims), invoices Ksh 5,000, records a manual payment to zero balance, reads and resolves a support ticket body, creates a business admin, reloads to prove a setting persisted, and finds `license.issued` and `invoice.payment_recorded` in the audit log. Zero console errors; local run 2.0m |
 | Central defect fixed: issue response shape | `POST /licenses` returned only `{id, claims, signature}` while `GET /licenses/:id` returns the full row. The console set that object as the selected licence and rendered `<Badge value={selected.status}>`; `undefined.replace` threw during render and React unmounted the whole page. The endpoint now returns the same shape as the GET, and `Badge` returns nothing for an absent value instead of crashing. Caught by the Central browser suite (blank screenshot, trace page error `Cannot read properties of undefined (reading 'replace')`) |
 | Central defect fixed: business detail 500 | `GET /businesses/:id` selected `edition` from `licenses` instead of joining `subscription_plans`, producing `no such column: edition`. Now joins and returns licence, subscriptions and routers |
@@ -66,7 +67,10 @@ not built, tested, or booted, it says so.
   (`database/migrations/central/0001_init.postgres.sql`) and its isolation
   suite passes on PostgreSQL 18.1, but the binary is not wired to PostgreSQL;
   it must not be described as Postgres-backed until that lands and is tested
-  through the service.
+  through the service. The port is staged in
+  `docs/CENTRAL-POSTGRES-PORT.md` with the measured surface, the RLS
+  constraint, the client choice and phased gates. The shared auth extractor no
+  longer depends on rusqlite; the routes still do.
 - Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
@@ -110,9 +114,11 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Wire Central to PostgreSQL using the verified schema: a per-request
-   `SET LOCAL netcore.business_id` from the authenticated session, then run
-   the isolation suite through the service, not only through psql.
+1. Execute phases 1–5 of `docs/CENTRAL-POSTGRES-PORT.md`: connection and
+   config, auth, platform routes, billing, then both browser suites against a
+   Postgres-backed Central. Set `netcore.business_id` per request from the
+   authenticated session and run the isolation suite through the service, not
+   only through psql.
 2. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
 3. Write the Tauri Windows manager source. Building the installer stays
