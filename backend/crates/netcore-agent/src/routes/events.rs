@@ -43,7 +43,7 @@ async fn ws_handler(
             .parse()
             .map_err(|_| ApiError::unauthorized("invalid token"))?,
     );
-    let user = authenticate(&headers, &state, Utc::now())?;
+    let user = authenticate(&headers, &state, Utc::now()).await?;
     user.require(Permission::ViewMonitoring)?;
     Ok(ws.on_upgrade(move |socket| feed(state, socket)))
 }

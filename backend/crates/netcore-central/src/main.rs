@@ -10,6 +10,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -22,9 +23,11 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+mod pg;
 mod routes;
 mod state;
 
+use pg::PgDb;
 use state::AppState;
 
 const CENTRAL_SCHEMA: &str = include_str!("../../../../database/migrations/central/0001_init.sql");
@@ -38,6 +41,13 @@ pub struct CentralConfig {
     pub token_ttl_secs: i64,
     pub dev_mode: bool,
     pub version: String,
+    /// `NETCORE_CENTRAL_DATABASE_URL`. Absent means SQLite, the current
+    /// development backend. A configured URL never falls back silently.
+    pub database_url: Option<String>,
+    /// `NETCORE_CENTRAL_MIGRATE=1`. Applies the Postgres schema on boot.
+    /// Off by default: a deployment applies migrations deliberately with an
+    /// administrator role. SQLite always migrates on boot.
+    pub migrate: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +88,29 @@ impl From<netcore_api::db::DbError> for CentralError {
     }
 }
 
+impl From<tokio_postgres::Error> for CentralError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        if let Some(db) = e.as_db_error() {
+            if db.code() == &tokio_postgres::error::SqlState::UNIQUE_VIOLATION {
+                return CentralError::Api(ApiError::conflict("constraint violation"));
+            }
+        }
+        CentralError::Api(ApiError::internal(e.to_string()))
+    }
+}
+
+impl CentralError {
+    /// Collapse to the API error the extractor needs. Configuration failures
+    /// during a request become a generic internal error; they were already
+    /// logged at startup.
+    pub fn into_api(self) -> ApiError {
+        match self {
+            CentralError::Api(e) => e,
+            CentralError::Config(message) => ApiError::internal(message),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -94,9 +127,40 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = CentralConfig::from_env()?;
-    let db = Db::open(&cfg.db_path)?;
-    db.migrate_with(CENTRAL_SCHEMA)?;
-    seed_owner(&db, &cfg)?;
+
+    // One backend per process. A configured Postgres URL never falls back to
+    // SQLite; an unreachable database fails startup.
+    let (db, pg) = match cfg.database_url.as_deref() {
+        Some(url) => {
+            let pg = PgDb::connect(url).await?;
+            if cfg.migrate {
+                pg.apply_schema().await?;
+            }
+            let generated = std::env::var("NETCORE_CENTRAL_ADMIN_PASSWORD").is_err();
+            let password = match std::env::var("NETCORE_CENTRAL_ADMIN_PASSWORD") {
+                Ok(p) => p,
+                Err(_) => generate_owner_password(),
+            };
+            if pg.seed_owner(&password).await? && generated {
+                print_owner_credentials(&password);
+            }
+            // Placeholder handle: no route reads it while Postgres mode is
+            // active. Routes outside auth and users answer 501.
+            (Db::in_memory()?, Some(pg))
+        }
+        None => {
+            let db = Db::open(&cfg.db_path)?;
+            db.migrate_with(CENTRAL_SCHEMA)?;
+            seed_owner(&db, &cfg)?;
+            (db, None)
+        }
+    };
+
+    if pg.is_some() {
+        tracing::warn!(
+            "PostgreSQL backend: auth and user routes are wired; platform, billing and licensing routes answer 501 until their port phases land"
+        );
+    }
 
     let signing_key = load_signing_key();
     if signing_key.is_none() {
@@ -107,6 +171,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         db,
+        pg,
         issuer: TokenIssuer::new(cfg.token_secret.clone(), cfg.token_ttl_secs),
         cfg: Arc::new(cfg.clone()),
         limiter: Arc::new(LoginLimiter::default_policy()),
@@ -114,11 +179,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         signing_key: Arc::new(RwLock::new(signing_key)),
     };
 
-    let api = Router::new()
-        .merge(routes::auth::routes())
-        .merge(routes::platform::routes())
-        .merge(routes::billing::routes())
-        .merge(routes::licensing::routes());
+    let api = if state.pg.is_some() {
+        Router::new()
+            .merge(routes::auth::routes())
+            .fallback(backend_not_ported)
+    } else {
+        Router::new()
+            .merge(routes::auth::routes())
+            .merge(routes::platform::routes())
+            .merge(routes::billing::routes())
+            .merge(routes::licensing::routes())
+    };
 
     let app = Router::new()
         .route("/healthz", get(health))
@@ -138,12 +209,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn health() -> Json<serde_json::Value> {
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "product": "NetCore Central",
-        "version": env!("CARGO_PKG_VERSION")
+        "version": env!("CARGO_PKG_VERSION"),
+        "database": if state.pg.is_some() { "postgres" } else { "sqlite" },
     }))
+}
+
+/// Everything outside the ported auth/user slice answers this on Postgres.
+/// Explicit 501 beats a silent SQLite read or a misleading 404.
+async fn backend_not_ported() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": {
+                "code": "backend_not_ported",
+                "message": "this route is not available on the PostgreSQL backend yet; see docs/CENTRAL-POSTGRES-PORT.md"
+            }
+        })),
+    )
 }
 
 impl CentralConfig {
@@ -179,6 +265,19 @@ impl CentralConfig {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| data_dir.join("central.db"));
 
+        let database_url = std::env::var("NETCORE_CENTRAL_DATABASE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(url) = &database_url {
+            if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+                return Err(CentralError::Config(
+                    "NETCORE_CENTRAL_DATABASE_URL must be a postgres:// or postgresql:// URL"
+                        .into(),
+                ));
+            }
+        }
+
         Ok(Self {
             bind: std::env::var("NETCORE_BIND").unwrap_or_else(|_| "127.0.0.1:9090".into()),
             db_path,
@@ -190,6 +289,10 @@ impl CentralConfig {
                 .unwrap_or(8 * 3600),
             dev_mode,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            database_url,
+            migrate: std::env::var("NETCORE_CENTRAL_MIGRATE")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         })
     }
 }
@@ -213,6 +316,27 @@ fn load_signing_key() -> Option<ed25519_dalek::SigningKey> {
     Some(ed25519_dalek::SigningKey::from_bytes(&seed))
 }
 
+fn generate_owner_password() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..24)
+        .map(|_| {
+            const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+            CHARS[rng.gen_range(0..CHARS.len())] as char
+        })
+        .collect()
+}
+
+fn print_owner_credentials(pw: &str) {
+    eprintln!("==============================================================");
+    eprintln!(" NETCORE CENTRAL first boot");
+    eprintln!(" Generated platform owner credentials:");
+    eprintln!("   username: owner");
+    eprintln!("   password: {pw}");
+    eprintln!(" Change this password immediately after signing in.");
+    eprintln!("==============================================================");
+}
+
 fn seed_owner(db: &Db, cfg: &CentralConfig) -> Result<(), Box<dyn std::error::Error>> {
     let count: i64 =
         db.with_conn(|c| c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0)))?;
@@ -222,22 +346,8 @@ fn seed_owner(db: &Db, cfg: &CentralConfig) -> Result<(), Box<dyn std::error::Er
     let password = match std::env::var("NETCORE_CENTRAL_ADMIN_PASSWORD") {
         Ok(p) => p,
         Err(_) => {
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
-            let pw: String = (0..24)
-                .map(|_| {
-                    const CHARS: &[u8] =
-                        b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-                    CHARS[rng.gen_range(0..CHARS.len())] as char
-                })
-                .collect();
-            eprintln!("==============================================================");
-            eprintln!(" NETCORE CENTRAL first boot");
-            eprintln!(" Generated platform owner credentials:");
-            eprintln!("   username: owner");
-            eprintln!("   password: {pw}");
-            eprintln!(" Change this password immediately after signing in.");
-            eprintln!("==============================================================");
+            let pw = generate_owner_password();
+            print_owner_credentials(&pw);
             pw
         }
     };

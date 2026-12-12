@@ -24,12 +24,16 @@ pub struct AppState {
     pub license_verified: bool,
 }
 
+#[async_trait::async_trait]
 impl AuthStore for AppState {
     fn issuer(&self) -> &TokenIssuer {
         &self.issuer
     }
 
-    fn session_by_token_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>, ApiError> {
+    async fn session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, ApiError> {
         self.db
             .with_conn(|c| {
                 c.query_row(
@@ -53,7 +57,7 @@ impl AuthStore for AppState {
             .map_err(ApiError::from)
     }
 
-    fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, ApiError> {
+    async fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, ApiError> {
         self.db
             .with_conn(|c| {
                 c.query_row(

@@ -17,6 +17,7 @@ use netcore_api::ApiError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::auth_pg;
 use crate::state::AppState;
 use crate::CentralError;
 
@@ -31,15 +32,15 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Deserialize)]
-pub struct LoginRequest {
-    username: String,
-    password: String,
+pub(crate) struct LoginRequest {
+    pub(crate) username: String,
+    pub(crate) password: String,
 }
 
 /// Proxy-aware client address for the login limiter. `X-Forwarded-For` is
 /// only meaningful behind a proxy that overwrites it; the first hop is used
 /// and the value is never trusted for authorisation, only for throttling.
-fn client_ip(headers: &HeaderMap) -> String {
+pub(crate) fn client_ip(headers: &HeaderMap) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
@@ -54,6 +55,9 @@ pub async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::login(state, headers, req).await;
+    }
     let ip = client_ip(&headers);
     if let Err(wait) = state.limiter.check(&ip) {
         return Err(CentralError::Api(ApiError::new(
@@ -136,6 +140,9 @@ pub async fn logout(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::logout(state, user).await;
+    }
     state.db.with_conn(|c| {
         c.execute(
             "UPDATE sessions SET revoked = 1 WHERE id = ?1",
@@ -149,6 +156,9 @@ pub async fn me(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::me(state, user).await;
+    }
     let business = if user.tenant_id == "platform" {
         Value::Null
     } else {
@@ -189,9 +199,9 @@ pub async fn me(
 }
 
 #[derive(Deserialize)]
-pub struct PasswordRequest {
-    current_password: String,
-    new_password: String,
+pub(crate) struct PasswordRequest {
+    pub(crate) current_password: String,
+    pub(crate) new_password: String,
 }
 
 pub async fn change_password(
@@ -199,7 +209,12 @@ pub async fn change_password(
     headers: HeaderMap,
     Json(req): Json<PasswordRequest>,
 ) -> Result<Json<Value>, CentralError> {
-    let user = authenticate(&headers, &state, Utc::now()).map_err(CentralError::Api)?;
+    if state.pg.is_some() {
+        return auth_pg::change_password(state, headers, req).await;
+    }
+    let user = authenticate(&headers, &state, Utc::now())
+        .await
+        .map_err(CentralError::Api)?;
     let current: String = state.db.with_conn(|c| {
         c.query_row(
             "SELECT password_hash FROM users WHERE id = ?1",
@@ -239,6 +254,9 @@ pub async fn list_users(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::list_users(state, user).await;
+    }
     state.require(&user, netcore_core::rbac::Permission::ManageUsers)?;
     let scope = state.scope(&user)?;
     let rows = state.db.with_conn(|c| {
@@ -272,11 +290,11 @@ pub async fn list_users(
 }
 
 #[derive(Deserialize)]
-pub struct NewUserRequest {
-    username: String,
-    password: String,
-    role: String,
-    business_id: Option<String>,
+pub(crate) struct NewUserRequest {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) role: String,
+    pub(crate) business_id: Option<String>,
 }
 
 pub async fn create_user(
@@ -284,6 +302,9 @@ pub async fn create_user(
     user: AuthUser,
     Json(req): Json<NewUserRequest>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::create_user(state, user, req).await;
+    }
     state.require(&user, netcore_core::rbac::Permission::ManageUsers)?;
     let role = role_from_str(req.role.trim())
         .ok_or_else(|| CentralError::Api(ApiError::validation("unknown role")))?;
@@ -355,10 +376,10 @@ pub async fn create_user(
 }
 
 #[derive(Deserialize)]
-pub struct PatchUserRequest {
-    active: Option<bool>,
-    role: Option<String>,
-    password: Option<String>,
+pub(crate) struct PatchUserRequest {
+    pub(crate) active: Option<bool>,
+    pub(crate) role: Option<String>,
+    pub(crate) password: Option<String>,
 }
 
 pub async fn patch_user(
@@ -367,6 +388,9 @@ pub async fn patch_user(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<PatchUserRequest>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return auth_pg::patch_user(state, actor, id, req).await;
+    }
     state.require(&actor, netcore_core::rbac::Permission::ManageUsers)?;
 
     let target: Option<(Option<String>, String, i64)> = state.db.with_conn(|c| {

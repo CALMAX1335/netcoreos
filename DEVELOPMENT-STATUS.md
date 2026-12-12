@@ -1,6 +1,6 @@
 # Development status
 
-Last updated: 2026-12-10. This file is the honest ledger. If something is
+Last updated: 2026-12-11. This file is the honest ledger. If something is
 not built, tested, or booted, it says so.
 
 ## Verified working
@@ -24,7 +24,9 @@ not built, tested, or booted, it says so.
 | Paid console regression suite | `web/e2e/paid-console.spec.ts` runs under Playwright against `web/e2e/stack.mjs`, which starts the real Central and agent binaries, has Central sign a Professional licence, has the agent verify it offline, and seeds one customer. The suite logs in, creates a PPPoE package, issues a manual invoice and pays it, attaches the package to the customer, invoices the subscription, pays that invoice and confirms the subscription becomes active, reloads to prove the figures come from the agent, checks the System licence and enabled modules, and fails on any console error. Local runs pass in 30-50s; ports 8080, 19092 and 4173 are closed and no node process remains afterwards |
 | nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green: 63 modules, two HTML entries (`index.html`, `central.html`), `main` 45.96 kB, `central` 57.72 kB, shared vendor 172.14 kB, CSS 16.93 kB (gzip 11.64 / 14.34 / 56.23 / 4.14 kB) |
-| Auth seam for the Postgres port | `netcore_api::auth::AuthStore` now asks for a session row and a user row (`SessionRecord` / `UserRecord`, booleans already converted) instead of handing out `&Db`; `authenticate()` and the `AuthUser` extractor contain no SQL. Five new unit tests drive the extractor with a fake store: live session accepted, revoked 401, expired 401, disabled 403, and a changed stored role applied immediately over the token. Agent and Central both implement the trait against SQLite today |
+| Auth seam for the Postgres port | `netcore_api::auth::AuthStore` asks for a session row and a user row (`SessionRecord` / `UserRecord`, booleans already converted) instead of handing out `&Db`; the methods are async because a network database cannot block the request thread. `authenticate()` and the `AuthUser` extractor contain no SQL. Five unit tests drive the extractor with a fake store: live session accepted, revoked 401, expired 401, disabled 403, and a changed stored role applied immediately over the token. The agent implements the trait against SQLite; Central dispatches to SQLite or PostgreSQL from the same extractor |
+| Central PostgreSQL backend, phases 1–2 | `NETCORE_CENTRAL_DATABASE_URL` switches `netcore-central` to PostgreSQL; absent keeps SQLite. An unreachable URL fails startup, never falls back. `/healthz` reports `database: postgres` or `sqlite`. Login, logout, `me`, password change, user list/create/patch and audit writes are served by PostgreSQL through `pg.rs` and `routes/auth_pg.rs`; every other route answers HTTP 501 `backend_not_ported` rather than reading the wrong backend. Schema application is opt-in (`NETCORE_CENTRAL_MIGRATE=1`) so a runtime account does not need DDL rights. `scripts/smoke-central-pg.ps1` on PostgreSQL 18.1 proves: platform and business login, scoped user listing, cross-tenant patch 404, session revoked on deactivation, login refused while disabled, owner password reset, self-service password change, logout revocation, five control-plane audit rows in Postgres, and the 501 boundary. `smoke-agent.ps1`, `smoke-central.ps1`, both Playwright suites and 66 unit tests stay green after the async seam change |
+| Central defect fixed: ticket scope assertion | `scripts/smoke-central.ps1` read `$ticket.id` before creating the ticket, so the cross-tenant ticket check requested an empty id and passed for the wrong reason. The ticket is now created before the check, and the 404 is against a real ticket id |
 | Central platform console | `web/central.html` is a second Vite entry over the same design system: sign-in (Central address, username, password), Overview, Businesses, BusinessDetail, Plans, Licences, Billing, Payments, Routers, Support, Users, Audit, Settings. `npm run e2e:central` runs Playwright against the real `netcore-central` binary (ports 19094/4174) and the built console. It signs in through the form, onboards a business, creates a Professional plan, issues and downloads a signed licence (asserts a 128-hex signature and the offline claims), invoices Ksh 5,000, records a manual payment to zero balance, reads and resolves a support ticket body, creates a business admin, reloads to prove a setting persisted, and finds `license.issued` and `invoice.payment_recorded` in the audit log. Zero console errors; local run 2.0m |
 | Central defect fixed: issue response shape | `POST /licenses` returned only `{id, claims, signature}` while `GET /licenses/:id` returns the full row. The console set that object as the selected licence and rendered `<Badge value={selected.status}>`; `undefined.replace` threw during render and React unmounted the whole page. The endpoint now returns the same shape as the GET, and `Badge` returns nothing for an absent value instead of crashing. Caught by the Central browser suite (blank screenshot, trace page error `Cannot read properties of undefined (reading 'replace')`) |
 | Central defect fixed: business detail 500 | `GET /businesses/:id` selected `edition` from `licenses` instead of joining `subscription_plans`, producing `no such column: edition`. Now joins and returns licence, subscriptions and routers |
@@ -62,15 +64,15 @@ not built, tested, or booted, it says so.
   workflow are written; neither has run.
 - Windows manager (Tauri): source not yet written; the local installer build
   is blocked on the host (see below).
-- `netcore-central` applies the SQLite schema and speaks only SQLite. The
-  PostgreSQL schema with row-level security is written
-  (`database/migrations/central/0001_init.postgres.sql`) and its isolation
-  suite passes on PostgreSQL 18.1, but the binary is not wired to PostgreSQL;
-  it must not be described as Postgres-backed until that lands and is tested
-  through the service. The port is staged in
-  `docs/CENTRAL-POSTGRES-PORT.md` with the measured surface, the RLS
-  constraint, the client choice and phased gates. The shared auth extractor no
-  longer depends on rusqlite; the routes still do.
+- `netcore-central` now serves authentication and user management on
+  PostgreSQL when `NETCORE_CENTRAL_DATABASE_URL` is set, but platform, billing
+  and licensing routes answer 501 on that backend. The SQLite path still
+  serves the full product and remains the default. Central must not be
+  described as Postgres-backed until phases 3–5 land and both browser suites
+  run against the database. The plan, the measured surface, the RLS constraint
+  and the phased gates live in `docs/CENTRAL-POSTGRES-PORT.md`. The shared auth
+  extractor and the auth/user routes are backend-neutral; the remaining routes
+  still call rusqlite directly.
 - Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
@@ -114,11 +116,10 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Execute phases 1–5 of `docs/CENTRAL-POSTGRES-PORT.md`: connection and
-   config, auth, platform routes, billing, then both browser suites against a
-   Postgres-backed Central. Set `netcore.business_id` per request from the
-   authenticated session and run the isolation suite through the service, not
-   only through psql.
+1. Execute phases 3–5 of `docs/CENTRAL-POSTGRES-PORT.md`: platform routes,
+   billing, then both browser suites against a Postgres-backed Central. Set
+   `netcore.business_id` per request from the authenticated session and run
+   the isolation suite through the service, not only through psql.
 2. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
 3. Write the Tauri Windows manager source. Building the installer stays

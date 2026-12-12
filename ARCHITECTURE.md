@@ -69,11 +69,13 @@ The router is the source of truth for its own network state. Central is the
 source of truth for commercial state. A Central outage cannot stop routing,
 DHCP, DNS or firewall operation.
 
-Central uses SQLite in development and in the shipped schema. A PostgreSQL
-schema with row-level security is written
-(`database/migrations/central/0001_init.postgres.sql`); its isolation suite
-passes on PostgreSQL 18.1, but the service is not wired to it. Do not call
-Central Postgres-backed until that work lands and is tested.
+Central defaults to SQLite for development and local runs. Setting
+`NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
+Authentication and user management are ported and gated on PostgreSQL 18.1;
+platform, billing and licensing routes answer HTTP 501 on that backend until
+phases 3–5 of `docs/CENTRAL-POSTGRES-PORT.md` land. Do not call Central
+Postgres-backed as a product claim until the full HTTP and browser suites run
+against it.
 
 ## 4. Licensing
 
@@ -115,8 +117,8 @@ The PostgreSQL schema carries the same isolation as row-level security:
 `netcore_platform` holds `BYPASSRLS`, and an unscoped session sees zero rows.
 `scripts/test-postgres-rls.ps1` proves the policies on PostgreSQL 18.1,
 including blocked cross-tenant writes and composite foreign keys. The service
-still runs on SQLite; the Postgres path is the deployment target, not the
-current binary.
+serves authentication and user management on PostgreSQL today; the remaining
+routes still run on SQLite while the port is phased.
 
 ## 6. Payments
 

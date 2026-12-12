@@ -107,8 +107,14 @@ On first start Central creates an `owner` account. Set
 `NETCORE_CENTRAL_ADMIN_PASSWORD` to choose the password, or read the generated
 one from the console. Change it after signing in.
 
-The development build applies the SQLite schema and speaks only SQLite. The
-PostgreSQL deployment schema and its row-level security are proven separately:
+The development build applies the SQLite schema and defaults to SQLite.
+Setting `NETCORE_CENTRAL_DATABASE_URL` switches authentication and user
+management to PostgreSQL; the remaining routes answer 501 on that backend
+until the port phases complete. `NETCORE_CENTRAL_MIGRATE=1` applies the
+Postgres schema on boot, which needs DDL rights; leave it off in production
+and apply the migration with an administrator role.
+
+The PostgreSQL schema and its row-level security are proven separately:
 `scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies
 `database/migrations/central/0001_init.postgres.sql`, creates the two service
 roles, and asserts tenant isolation. It needs the PostgreSQL binaries and
@@ -119,8 +125,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rl
   -PgBin C:\path\to\pgsql\bin
 ```
 
-The service is not wired to PostgreSQL yet; do not run Central against Postgres
-and call it supported.
+`scripts/smoke-central-pg.ps1` does the same and then drives the ported HTTP
+surface against the real binary. Do not call Central Postgres-backed until
+the full product suites run against it.
 
 To check Central's HTTP flow end to end, run the smoke test. It starts a
 throwaway instance on port 19090 with a deterministic signing key, creates a

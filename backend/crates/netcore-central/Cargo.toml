@@ -26,3 +26,5 @@ axum.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 ed25519-dalek.workspace = true
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+async-trait = "0.1"

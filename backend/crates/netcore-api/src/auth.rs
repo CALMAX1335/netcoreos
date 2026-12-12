@@ -150,12 +150,16 @@ pub struct UserRecord {
     pub active: bool,
 }
 
-pub trait AuthStore {
+#[async_trait::async_trait]
+pub trait AuthStore: Send + Sync {
     fn issuer(&self) -> &TokenIssuer;
     /// Resolve a session by the hash of the bearer token it was issued for.
-    fn session_by_token_hash(&self, token_hash: &str) -> Result<Option<SessionRecord>, ApiError>;
+    async fn session_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<SessionRecord>, ApiError>;
     /// Read the account row for `user_id`, or `None` if it no longer exists.
-    fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, ApiError>;
+    async fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, ApiError>;
 }
 
 #[derive(Debug, Clone)]
@@ -186,7 +190,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
 ///
 /// The role is re-read from the database on every request so a demotion takes
 /// effect immediately rather than at token expiry.
-pub fn authenticate(
+pub async fn authenticate(
     headers: &HeaderMap,
     store: &dyn AuthStore,
     now: DateTime<Utc>,
@@ -195,7 +199,7 @@ pub fn authenticate(
         bearer_token(headers).ok_or_else(|| ApiError::unauthorized("missing bearer token"))?;
     let claims = store.issuer().verify(&token, now)?;
     let token_hash = hash_token(&token);
-    let Some(session) = store.session_by_token_hash(&token_hash)? else {
+    let Some(session) = store.session_by_token_hash(&token_hash).await? else {
         return Err(ApiError::unauthorized("session not found"));
     };
     if session.revoked {
@@ -207,7 +211,7 @@ pub fn authenticate(
     if session.user_id != claims.sub {
         return Err(ApiError::unauthorized("session/user mismatch"));
     }
-    let Some(user) = store.user_by_id(&session.user_id)? else {
+    let Some(user) = store.user_by_id(&session.user_id).await? else {
         return Err(ApiError::unauthorized("user not found"));
     };
     if !user.active {
@@ -378,7 +382,7 @@ where
         parts: &mut axum::http::request::Parts,
         state: &S,
     ) -> Result<Self, Self::Rejection> {
-        authenticate(&parts.headers, state, Utc::now())
+        authenticate(&parts.headers, state, Utc::now()).await
     }
 }
 
@@ -478,16 +482,20 @@ mod tests {
         user: Option<UserRecord>,
     }
 
+    #[async_trait::async_trait]
     impl AuthStore for FakeStore {
         fn issuer(&self) -> &TokenIssuer {
             &self.issuer
         }
 
-        fn session_by_token_hash(&self, _hash: &str) -> Result<Option<SessionRecord>, ApiError> {
+        async fn session_by_token_hash(
+            &self,
+            _hash: &str,
+        ) -> Result<Option<SessionRecord>, ApiError> {
             Ok(self.session.clone())
         }
 
-        fn user_by_id(&self, _id: &str) -> Result<Option<UserRecord>, ApiError> {
+        async fn user_by_id(&self, _id: &str) -> Result<Option<UserRecord>, ApiError> {
             Ok(self.user.clone())
         }
     }
@@ -534,45 +542,49 @@ mod tests {
         }
     }
 
-    #[test]
-    fn authenticate_accepts_a_live_session() {
+    #[tokio::test]
+    async fn authenticate_accepts_a_live_session() {
         let f = fake_session();
-        let user = authenticate(&f.headers, &f.store, now()).expect("live session");
+        let user = authenticate(&f.headers, &f.store, now())
+            .await
+            .expect("live session");
         assert_eq!(user.user_id, "u1");
         assert_eq!(user.tenant_id, "biz-1");
         assert_eq!(user.role, netcore_core::rbac::Role::BusinessOwner);
         assert!(!f.token.is_empty());
     }
 
-    #[test]
-    fn authenticate_rejects_a_revoked_session() {
+    #[tokio::test]
+    async fn authenticate_rejects_a_revoked_session() {
         let mut f = fake_session();
         f.store.session.as_mut().unwrap().revoked = true;
-        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        let err = authenticate(&f.headers, &f.store, now()).await.unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn authenticate_rejects_an_expired_session() {
+    #[tokio::test]
+    async fn authenticate_rejects_an_expired_session() {
         let mut f = fake_session();
         f.store.session.as_mut().unwrap().expires_at = now().timestamp() - 1;
-        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        let err = authenticate(&f.headers, &f.store, now()).await.unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn authenticate_rejects_a_disabled_account() {
+    #[tokio::test]
+    async fn authenticate_rejects_a_disabled_account() {
         let mut f = fake_session();
         f.store.user.as_mut().unwrap().active = false;
-        let err = authenticate(&f.headers, &f.store, now()).unwrap_err();
+        let err = authenticate(&f.headers, &f.store, now()).await.unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn authenticate_rereads_the_stored_role() {
+    #[tokio::test]
+    async fn authenticate_rereads_the_stored_role() {
         let mut f = fake_session();
         f.store.user.as_mut().unwrap().role = "read_only".into();
-        let user = authenticate(&f.headers, &f.store, now()).expect("live session");
+        let user = authenticate(&f.headers, &f.store, now())
+            .await
+            .expect("live session");
         // The token says business_owner; the stored row wins immediately.
         assert_eq!(user.role, netcore_core::rbac::Role::ReadOnly);
     }

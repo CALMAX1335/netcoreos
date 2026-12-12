@@ -1,24 +1,34 @@
 # Central to PostgreSQL — port plan
 
-Status: **staged, not wired.** `netcore-central` 1.0.0 still opens SQLite. This
-document is the working plan for the port, with the measured surface it has to
-cover. Do not describe Central as Postgres-backed until the phases below land
-and the gate in each phase passes.
+Status: **phases 1-2 landed and gated; phases 3-5 not started.** A configured
+`NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL, and the
+authentication and user-management routes are served by it. Platform, billing
+and licensing routes answer HTTP 501 `backend_not_ported` on that backend
+instead of silently reading SQLite. Unset, the service still runs the SQLite
+development backend; the full Central HTTP and browser suites run there.
+Do not call Central "Postgres-backed" as a product claim until phase 5 passes.
 
 ## What already landed
 
-`netcore_api::auth::AuthStore` no longer hands out `&Db`. It asks for two rows:
+`netcore_api::auth::AuthStore` no longer hands out `&Db`. It asks for two rows,
+asynchronously, because a network database cannot block the request thread:
 
 ```rust
-fn session_by_token_hash(&self, hash: &str) -> Result<Option<SessionRecord>, ApiError>;
-fn user_by_id(&self, id: &str) -> Result<Option<UserRecord>, ApiError>;
+async fn session_by_token_hash(&self, hash: &str) -> Result<Option<SessionRecord>, ApiError>;
+async fn user_by_id(&self, id: &str) -> Result<Option<UserRecord>, ApiError>;
 ```
 
 `authenticate()` and the `AuthUser` extractor contain no SQL. The agent
-implements the trait against SQLite; Central implements it against SQLite
-today and can implement it against Postgres without changing the extractor.
-`SessionRecord.revoked` and `UserRecord.active` are booleans, so each backend
-owns its integer/boolean conversion. The unused `tenant()` method is gone.
+implements the trait against SQLite; Central dispatches to SQLite or Postgres
+from the same extractor. `SessionRecord.revoked` and `UserRecord.active` are
+booleans, so each backend owns its integer/boolean conversion. The unused
+`tenant()` method is gone.
+
+Phase 2 lives in `netcore-central/src/routes/auth_pg.rs` and
+`netcore-central/src/pg.rs`. The SQLite handlers remain untouched and branch
+away when a Postgres handle is present. That duplication is deliberately
+temporary: phase 7 deletes the SQLite Central path once the browser suite runs
+against Postgres.
 
 ## Measured surface
 
@@ -75,37 +85,48 @@ migration and RLS test.
 
 ## Client choice
 
-Recommended: the synchronous `postgres` crate behind `tokio::task::spawn_blocking`.
-The existing query code is blocking Rust; keeping it blocking means no borrowed
-row lifetimes across `.await`, and the rewrite stays mechanical. A `CentralDb`
-wrapper exposes `run(|client| -> Result<T, postgres::Error>)` and serialises
-per-connection use.
+Chosen: **`tokio-postgres` 0.7** with the `with-chrono-0_4` feature. The auth
+seam is already async, so the driver fits the request path without
+`spawn_blocking`, and each query method reads rows into owned structs before
+returning, which keeps borrowed row lifetimes inside the driver call. One
+connection sits behind an async mutex for now, in `PgDb`. That serialises
+database access and is candidly not the final shape: phase 3 introduces the
+two pools described above (`netcore_platform`, `netcore_app`) with
+`deadpool-postgres` or an equivalent, and the mutex disappears.
+
+Rejected: the synchronous `postgres` crate behind `spawn_blocking` (an extra
+thread hop on every authenticated request, and the borrow rules make the
+extractor harder to keep `Send`), and a SQL-rewriting shim that emulates
+rusqlite on Postgres (the boolean, timestamp, JSONB and DATE deltas leak
+through and fail at row-decode time instead of compile time).
 
 Constraint: this path uses `NoTls`. Acceptable for a loopback socket, a Unix
 socket, or a private network with TLS terminated by the platform. TLS to the
-database requires `postgres-rustls` or a native TLS connector and a separate
-verification run; do not claim encrypted database transport before that.
-
-Alternative rejected for v1: a SQL-rewriting shim that emulates rusqlite on
-Postgres. The type deltas above (booleans, timestamps, JSONB, DATE) leak through
-the shim and make failures appear at row-decode time instead of compile time.
+database requires a connector and a separate verification run; do not claim
+encrypted database transport before that.
 
 ## Phases and gates
 
 Each phase ends green on the gate before the next starts.
 
-1. **Config and connection.** `NETCORE_CENTRAL_DATABASE_URL` set → Postgres;
-   unset → SQLite (dev and smoke). Unreachable URL fails startup, never falls
-   back silently. `/healthz` reports the backend, not the DSN.
-   Gate: unit test for config parsing; live connect against the local
-   PostgreSQL 18.1 throwaway cluster; SQLite path unchanged.
-2. **Authentication.** Login, logout, `me`, password change, user list/create/
-   patch. Auth lookup through the platform pool; session write and user rows
-   under the right scope. Gate: `smoke-central.ps1` login/user/cross-tenant
-   sections against Postgres, plus a revoked-session and deactivated-user test.
-3. **Platform routes.** Businesses, plans, licences, routers, support, settings,
-   audit, dashboard. Licence signing stays in memory; only storage changes.
-   Gate: full Central HTTP smoke against Postgres, including
+1. **Config and connection. Done.** `NETCORE_CENTRAL_DATABASE_URL` set →
+   Postgres; unset → SQLite (dev and smoke). Unreachable URL fails startup,
+   never falls back silently. `/healthz` reports `database: postgres|sqlite`.
+   `NETCORE_CENTRAL_MIGRATE=1` applies the schema on boot; off by default
+   because a deployment applies migrations with an administrator role. The
+   gate passed: live connect against the local PostgreSQL 18.1 throwaway
+   cluster; SQLite path unchanged.
+2. **Authentication. Done.** Login, logout, `me`, password change, user
+   list/create/patch. Auth lookup through the platform role; sessions, users
+   and audit rows written there too, scoped in the handler. Gate passed:
+   `scripts/smoke-central-pg.ps1` covers platform and business login, scoped
+   user listing, cross-tenant patch refused 404, session revoked on
+   deactivation, login refused while disabled, owner password reset,
+   self-service password change, logout revocation, audit rows written in
+   Postgres, and the 501 boundary for unported routes.
+3. **Platform routes. Next.** Businesses, plans, licences, routers, support,
+   settings, audit, dashboard. Licence signing stays in memory; only storage
+   changes. Gate: full Central HTTP smoke against Postgres, including
    `business detail ok licence=professional subscriptions=1`, settings
    round-trip, ticket body, audit entries.
 4. **Billing.** Invoices, manual payments, idempotency, overpayment refusal.
@@ -137,12 +158,14 @@ Each phase ends green on the gate before the next starts.
 - No claim of Postgres support in `README`, `INSTALL`, or `DEVELOPMENT-STATUS`
   until phase 5 is green.
 
-## Test harness to add
+## Test harness
 
-`scripts/smoke-central-pg.ps1`: initialises a throwaway PostgreSQL cluster (the
-same binaries already used by `test-postgres-rls.ps1`), applies
-`0001_init.postgres.sql`, creates `netcore_app` and `netcore_platform`, starts
-`netcore-central` with `NETCORE_CENTRAL_DATABASE_URL`, and runs the existing
-`smoke-central.ps1` assertions against it. Ports and data directories are
-temporary and removed on exit; the owner password and token secret are
-generated per run.
+`scripts/smoke-central-pg.ps1` (built) initialises a throwaway PostgreSQL
+cluster with the same binaries as `test-postgres-rls.ps1`, applies
+`0001_init.postgres.sql` and the role bootstrap as the administrator role,
+starts `netcore-central` with `NETCORE_CENTRAL_DATABASE_URL` and
+`NETCORE_CENTRAL_MIGRATE=0`, and drives the phase-2 surface. Ports and data
+directories are temporary and removed on exit; the owner password, role
+password and token secret are generated per run. `pg_ctl start` goes through
+`System.Diagnostics.Process` without redirection because the postmaster
+inherits the pipe and would otherwise hold the caller open forever.

@@ -7,11 +7,15 @@ use netcore_api::auth::{AuthStore, LoginLimiter, SessionRecord, TokenIssuer, Use
 use netcore_api::Db;
 use netcore_core::rbac::Permission;
 
+use crate::pg::PgDb;
 use crate::{CentralConfig, CentralError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
+    /// Present when this process serves the PostgreSQL backend. Auth and user
+    /// routes branch on it; everything else answers 501.
+    pub pg: Option<PgDb>,
     pub issuer: TokenIssuer,
     pub cfg: Arc<CentralConfig>,
     pub limiter: Arc<LoginLimiter>,
@@ -22,15 +26,28 @@ pub struct AppState {
     pub signing_key: Arc<RwLock<Option<ed25519_dalek::SigningKey>>>,
 }
 
+#[async_trait::async_trait]
 impl AuthStore for AppState {
     fn issuer(&self) -> &TokenIssuer {
         &self.issuer
     }
 
-    fn session_by_token_hash(
+    async fn session_by_token_hash(
         &self,
         token_hash: &str,
     ) -> Result<Option<SessionRecord>, netcore_api::ApiError> {
+        if let Some(pg) = &self.pg {
+            let row = pg
+                .session_by_token_hash(token_hash)
+                .await
+                .map_err(CentralError::into_api)?;
+            return Ok(row.map(|(id, user_id, expires_at, revoked)| SessionRecord {
+                id,
+                user_id,
+                expires_at,
+                revoked,
+            }));
+        }
         self.db
             .with_conn(|c| {
                 c.query_row(
@@ -54,7 +71,18 @@ impl AuthStore for AppState {
             .map_err(netcore_api::ApiError::from)
     }
 
-    fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, netcore_api::ApiError> {
+    async fn user_by_id(&self, user_id: &str) -> Result<Option<UserRecord>, netcore_api::ApiError> {
+        if let Some(pg) = &self.pg {
+            let row = pg
+                .user_by_id(user_id)
+                .await
+                .map_err(CentralError::into_api)?;
+            return Ok(row.map(|(username, role, active)| UserRecord {
+                username,
+                role,
+                active,
+            }));
+        }
         self.db
             .with_conn(|c| {
                 c.query_row(
@@ -120,6 +148,49 @@ impl AppState {
         self.started.elapsed().as_secs()
     }
 
+    /// Audit on the active backend. Postgres mode writes to Postgres; a
+    /// failure is logged and never fails the request. SQLite mode keeps the
+    /// original synchronous path.
+    pub async fn audit_pg(
+        &self,
+        user: Option<&netcore_api::AuthUser>,
+        business_id: Option<&str>,
+        action: &str,
+        target: Option<&str>,
+        detail: Option<&str>,
+        ip: Option<&str>,
+    ) {
+        let Some(pg) = &self.pg else {
+            self.audit(user, business_id, action, target, detail, ip);
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (actor_id, actor_name, role) = match user {
+            Some(u) => (
+                Some(u.user_id.clone()),
+                u.username.clone(),
+                netcore_api::auth::role_to_str(u.role).to_string(),
+            ),
+            None => (None, "system".to_string(), "system".to_string()),
+        };
+        if let Err(e) = pg
+            .insert_audit(
+                &id,
+                business_id,
+                actor_id.as_deref(),
+                &actor_name,
+                &role,
+                action,
+                target,
+                detail,
+                ip,
+            )
+            .await
+        {
+            tracing::error!(error = %e, "failed to write central audit log");
+        }
+    }
+
     pub fn require(
         &self,
         user: &netcore_api::AuthUser,
@@ -180,6 +251,7 @@ mod tests {
             .expect("central schema applies");
         AppState {
             db,
+            pg: None,
             issuer: TokenIssuer::new(vec![7u8; 32], 3600),
             cfg: Arc::new(CentralConfig {
                 bind: "127.0.0.1:0".into(),
@@ -189,6 +261,8 @@ mod tests {
                 token_ttl_secs: 3600,
                 dev_mode: true,
                 version: "test".into(),
+                database_url: None,
+                migrate: false,
             }),
             limiter: Arc::new(LoginLimiter::default_policy()),
             started: Instant::now(),

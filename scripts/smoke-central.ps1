@@ -135,6 +135,12 @@ try {
     } $owner
     "businesses created      ok  A=$($bizA.id) B=$($bizB.id)"
 
+    # Created before the cross-tenant checks so the ticket-scope assertion
+    # below has a real id. An empty id would 404 for the wrong reason.
+    $ticket = Call-Api POST "/support/tickets" @{
+        business_id = $bizA.id; subject = "Smoke ticket"; body = "Router down since 08:10"
+    } $owner
+
     $invoice = Call-Api POST "/invoices" @{
         business_id = $bizA.id; amount_cents = 5000; due_days = 14; description = "Smoke invoice"
     } $owner
@@ -234,9 +240,6 @@ try {
     if ($smokeSetting.value -ne "smoke-value") { throw "settings round-trip lost the value" }
     "settings                ok  round-trip"
 
-    $ticket = Call-Api POST "/support/tickets" @{
-        business_id = $bizA.id; subject = "Smoke ticket"; body = "Router down since 08:10"
-    } $owner
     $ticketDetail = Call-Api GET "/support/tickets/$($ticket.id)" $null $owner
     if ($ticketDetail.ticket.body -ne "Router down since 08:10") {
         throw "ticket detail did not return the body"
