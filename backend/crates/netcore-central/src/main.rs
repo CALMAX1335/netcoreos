@@ -158,7 +158,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if pg.is_some() {
         tracing::warn!(
-            "PostgreSQL backend: auth and user routes are wired; platform, billing and licensing routes answer 501 until their port phases land"
+            "PostgreSQL backend: auth, user and platform routes are wired; billing and licensing routes answer 501 until their port phases land"
         );
     }
 
@@ -182,6 +182,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let api = if state.pg.is_some() {
         Router::new()
             .merge(routes::auth::routes())
+            .merge(routes::platform::routes())
             .fallback(backend_not_ported)
     } else {
         Router::new()

@@ -224,6 +224,21 @@ impl AppState {
         }
     }
 
+    /// Platform routes on the PostgreSQL backend are served to platform staff
+    /// until the tenant-scoped app pool lands. A business session gets an
+    /// explicit 501 instead of rows read through a BYPASSRLS connection.
+    pub fn require_platform_scope(&self, user: &netcore_api::AuthUser) -> Result<(), CentralError> {
+        if self.scope(user)?.is_none() {
+            Ok(())
+        } else {
+            Err(CentralError::Api(netcore_api::ApiError::new(
+                axum::http::StatusCode::NOT_IMPLEMENTED,
+                "business_scope_not_ported",
+                "business-scoped platform routes are not served on the PostgreSQL backend yet",
+            )))
+        }
+    }
+
     /// Assert that `business_id` is reachable by this caller.
     pub fn assert_in_scope(
         &self,

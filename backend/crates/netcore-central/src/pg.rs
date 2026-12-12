@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::types::ToSql;
+use tokio_postgres::{Client, NoTls, Row};
 
 use crate::{CentralConfig, CentralError};
 
@@ -391,6 +392,61 @@ impl PgDb {
             )
             .await?;
         Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+    }
+
+    /// Parameterised read for the platform routes. Locking is per call; the
+    /// platform operations are short and Central's write volume is low.
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, CentralError> {
+        let client = self.client.lock().await;
+        Ok(client.query(sql, params).await?)
+    }
+
+    pub async fn query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, CentralError> {
+        let client = self.client.lock().await;
+        Ok(client.query_opt(sql, params).await?)
+    }
+
+    pub async fn query_one(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, CentralError> {
+        let client = self.client.lock().await;
+        Ok(client.query_one(sql, params).await?)
+    }
+
+    pub async fn execute(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, CentralError> {
+        let client = self.client.lock().await;
+        Ok(client.execute(sql, params).await?)
+    }
+
+    /// Upsert a settings map in one transaction, matching the SQLite path.
+    pub async fn set_settings(&self, entries: &[(String, String)]) -> Result<(), CentralError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        for (key, value) in entries {
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
+                 ON CONFLICT (key) DO UPDATE
+                 SET value = excluded.value, updated_at = excluded.updated_at",
+                &[key, value],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 }
 

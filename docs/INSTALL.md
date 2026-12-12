@@ -108,11 +108,12 @@ On first start Central creates an `owner` account. Set
 one from the console. Change it after signing in.
 
 The development build applies the SQLite schema and defaults to SQLite.
-Setting `NETCORE_CENTRAL_DATABASE_URL` switches authentication and user
-management to PostgreSQL; the remaining routes answer 501 on that backend
-until the port phases complete. `NETCORE_CENTRAL_MIGRATE=1` applies the
-Postgres schema on boot, which needs DDL rights; leave it off in production
-and apply the migration with an administrator role.
+Setting `NETCORE_CENTRAL_DATABASE_URL` switches authentication, user
+management and the platform routes to PostgreSQL; billing, licensing and
+business-scope requests answer 501 on that backend until the port phases
+complete. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on boot,
+which needs DDL rights; leave it off in production and apply the migration
+with an administrator role.
 
 The PostgreSQL schema and its row-level security are proven separately:
 `scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies

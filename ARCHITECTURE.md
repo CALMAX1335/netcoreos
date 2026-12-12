@@ -71,11 +71,11 @@ DHCP, DNS or firewall operation.
 
 Central defaults to SQLite for development and local runs. Setting
 `NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
-Authentication and user management are ported and gated on PostgreSQL 18.1;
-platform, billing and licensing routes answer HTTP 501 on that backend until
-phases 3–5 of `docs/CENTRAL-POSTGRES-PORT.md` land. Do not call Central
-Postgres-backed as a product claim until the full HTTP and browser suites run
-against it.
+Authentication, user management and the platform routes are ported and gated
+on PostgreSQL 18.1; billing, licensing and business-scope requests answer HTTP
+501 on that backend until the remaining phases of
+`docs/CENTRAL-POSTGRES-PORT.md` land. Do not call Central Postgres-backed as a
+product claim until the full HTTP and browser suites run against it.
 
 ## 4. Licensing
 

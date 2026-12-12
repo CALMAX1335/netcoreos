@@ -37,6 +37,9 @@ pub async fn dashboard(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::dashboard(state, user).await;
+    }
     state.require(&user, Permission::ViewRevenue)?;
     let scope = state.scope(&user)?;
 
@@ -145,12 +148,12 @@ pub async fn dashboard(
 }
 
 #[derive(Deserialize)]
-pub struct BusinessQuery {
+pub(crate) struct BusinessQuery {
     #[serde(default)]
-    search: String,
-    status: Option<String>,
+    pub(crate) search: String,
+    pub(crate) status: Option<String>,
     #[serde(flatten)]
-    page: Page,
+    pub(crate) page: Page,
 }
 
 pub async fn list_businesses(
@@ -158,6 +161,9 @@ pub async fn list_businesses(
     user: AuthUser,
     Query(q): Query<BusinessQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::list_businesses(state, user, q).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
@@ -207,15 +213,15 @@ pub async fn list_businesses(
 }
 
 #[derive(Deserialize)]
-pub struct NewBusiness {
-    name: String,
-    business_type: String,
-    reg_number: Option<String>,
-    country: String,
-    contact_person: String,
-    email: String,
-    phone: String,
-    address: Option<String>,
+pub(crate) struct NewBusiness {
+    pub(crate) name: String,
+    pub(crate) business_type: String,
+    pub(crate) reg_number: Option<String>,
+    pub(crate) country: String,
+    pub(crate) contact_person: String,
+    pub(crate) email: String,
+    pub(crate) phone: String,
+    pub(crate) address: Option<String>,
 }
 
 pub async fn create_business(
@@ -223,6 +229,9 @@ pub async fn create_business(
     user: AuthUser,
     Json(req): Json<NewBusiness>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::create_business(state, user, req).await;
+    }
     state.require(&user, Permission::ManageBusinesses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -286,6 +295,9 @@ pub async fn get_business(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::get_business(state, user, id).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     state.assert_in_scope(&user, &id)?;
 
@@ -399,13 +411,13 @@ pub async fn get_business(
 }
 
 #[derive(Deserialize)]
-pub struct PatchBusiness {
-    name: Option<String>,
-    contact_person: Option<String>,
-    email: Option<String>,
-    phone: Option<String>,
-    address: Option<String>,
-    reg_number: Option<String>,
+pub(crate) struct PatchBusiness {
+    pub(crate) name: Option<String>,
+    pub(crate) contact_person: Option<String>,
+    pub(crate) email: Option<String>,
+    pub(crate) phone: Option<String>,
+    pub(crate) address: Option<String>,
+    pub(crate) reg_number: Option<String>,
 }
 
 pub async fn patch_business(
@@ -414,6 +426,9 @@ pub async fn patch_business(
     Path(id): Path<String>,
     Json(req): Json<PatchBusiness>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::patch_business(state, user, id, req).await;
+    }
     state.require(&user, Permission::ManageBusinesses)?;
     state.assert_in_scope(&user, &id)?;
 
@@ -474,9 +489,9 @@ pub async fn patch_business(
 }
 
 #[derive(Deserialize)]
-pub struct StatusRequest {
-    status: String,
-    note: Option<String>,
+pub(crate) struct StatusRequest {
+    pub(crate) status: String,
+    pub(crate) note: Option<String>,
 }
 
 pub async fn set_business_status(
@@ -485,6 +500,9 @@ pub async fn set_business_status(
     Path(id): Path<String>,
     Json(req): Json<StatusRequest>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::set_business_status(state, user, id, req).await;
+    }
     state.require(&user, Permission::ManageBusinesses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -518,10 +536,10 @@ pub async fn set_business_status(
 }
 
 #[derive(Deserialize)]
-pub struct RouterQuery {
-    status: Option<String>,
+pub(crate) struct RouterQuery {
+    pub(crate) status: Option<String>,
     #[serde(flatten)]
-    page: Page,
+    pub(crate) page: Page,
 }
 
 pub async fn list_routers(
@@ -529,6 +547,9 @@ pub async fn list_routers(
     user: AuthUser,
     Query(q): Query<RouterQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::list_routers(state, user, q).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
@@ -564,10 +585,10 @@ pub async fn list_routers(
 }
 
 #[derive(Deserialize)]
-pub struct AuditQuery {
+pub(crate) struct AuditQuery {
     #[serde(default = "default_limit")]
-    limit: i64,
-    action: Option<String>,
+    pub(crate) limit: i64,
+    pub(crate) action: Option<String>,
 }
 
 fn default_limit() -> i64 {
@@ -579,6 +600,9 @@ pub async fn list_audit(
     user: AuthUser,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::list_audit(state, user, q).await;
+    }
     state.require(&user, Permission::ViewAudit)?;
     let scope = state.scope(&user)?;
     let limit = q.limit.clamp(1, 500);
@@ -615,6 +639,9 @@ pub async fn list_tickets(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::list_tickets(state, user).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let scope = state.scope(&user)?;
     let rows = state.db.with_conn(|c| {
@@ -645,10 +672,10 @@ pub async fn list_tickets(
 }
 
 #[derive(Deserialize)]
-pub struct NewTicket {
-    business_id: Option<String>,
-    subject: String,
-    body: String,
+pub(crate) struct NewTicket {
+    pub(crate) business_id: Option<String>,
+    pub(crate) subject: String,
+    pub(crate) body: String,
 }
 
 pub async fn create_ticket(
@@ -656,6 +683,9 @@ pub async fn create_ticket(
     user: AuthUser,
     Json(req): Json<NewTicket>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::create_ticket(state, user, req).await;
+    }
     state.require(&user, Permission::ManageSupport)?;
     let scope = state.scope(&user)?;
     let business_id = match (scope, req.business_id) {
@@ -701,8 +731,8 @@ pub async fn create_ticket(
 }
 
 #[derive(Deserialize)]
-pub struct TicketPatch {
-    status: String,
+pub(crate) struct TicketPatch {
+    pub(crate) status: String,
 }
 
 /// One ticket with its body. The list stays compact; the body is only read
@@ -712,6 +742,9 @@ pub async fn get_ticket(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::get_ticket(state, user, id).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let row = state.db.with_conn(|c| {
         c.query_row(
@@ -755,6 +788,9 @@ pub async fn patch_ticket(
     Path(id): Path<String>,
     Json(req): Json<TicketPatch>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::patch_ticket(state, user, id, req).await;
+    }
     state.require(&user, Permission::ManageSupport)?;
     let allowed = ["open", "pending", "resolved", "closed"];
     if !allowed.contains(&req.status.as_str()) {
@@ -792,6 +828,9 @@ pub async fn get_settings(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::get_settings(state, user).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let rows = state.db.with_conn(|c| {
         let mut stmt = c.prepare("SELECT key, value, updated_at FROM settings ORDER BY key")?;
@@ -810,8 +849,8 @@ pub async fn get_settings(
 }
 
 #[derive(Deserialize)]
-pub struct SettingsUpdate {
-    settings: std::collections::HashMap<String, String>,
+pub(crate) struct SettingsUpdate {
+    pub(crate) settings: std::collections::HashMap<String, String>,
 }
 
 pub async fn put_settings(
@@ -819,6 +858,9 @@ pub async fn put_settings(
     user: AuthUser,
     Json(req): Json<SettingsUpdate>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::platform_pg::put_settings(state, user, req).await;
+    }
     state.require(&user, Permission::ManagePlatformSettings)?;
     let now = Utc::now().to_rfc3339();
     state.db.with_conn(|c| {

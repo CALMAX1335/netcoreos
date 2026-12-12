@@ -1,13 +1,11 @@
--- NetCore Central — PostgreSQL schema (deployment target).
+-- NetCore Central — PostgreSQL schema.
 --
--- STATUS: this file is NOT used by netcore-central 1.0.0. That binary speaks
--- SQLite through rusqlite (see 0001_init.sql). This is the schema the
--- PostgreSQL deployment requires, including the row-level security that the
--- SQLite build cannot provide. The schema and its policies are exercised by
--- scripts/test-postgres-rls.ps1 on PostgreSQL 18.1; wiring the service needs
--- a Postgres client and a per-request `SET LOCAL netcore.business_id = ...`,
--- and that is not shipped yet. Do not describe Central as Postgres-backed
--- until that work lands and is tested.
+-- The service applies this under NETCORE_CENTRAL_MIGRATE=1, or an
+-- administrator applies it before the service starts. Authentication, user
+-- management and the platform routes are served on this backend; billing,
+-- licensing and business-scope requests are still ported. See
+-- docs/CENTRAL-POSTGRES-PORT.md. Do not describe Central as fully
+-- Postgres-backed until the browser suites run against it.
 --
 -- Roles:
 --   netcore_app       — the service; subject to RLS
