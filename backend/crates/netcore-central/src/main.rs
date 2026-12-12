@@ -158,7 +158,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if pg.is_some() {
         tracing::warn!(
-            "PostgreSQL backend: auth, user and platform routes are wired; billing and licensing routes answer 501 until their port phases land"
+            "PostgreSQL backend: all Central routes are wired for platform staff; business-scope requests answer 501 until the tenant pool lands"
         );
     }
 
@@ -179,22 +179,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         signing_key: Arc::new(RwLock::new(signing_key)),
     };
 
-    let api = if state.pg.is_some() {
-        Router::new()
-            .merge(routes::auth::routes())
-            .merge(routes::platform::routes())
-            .fallback(backend_not_ported)
-    } else {
-        Router::new()
-            .merge(routes::auth::routes())
-            .merge(routes::platform::routes())
-            .merge(routes::billing::routes())
-            .merge(routes::licensing::routes())
-    };
+    // Both backends register the same routes; each handler dispatches on
+    // `state.pg` before touching SQLite.
+    let api = Router::new()
+        .merge(routes::auth::routes())
+        .merge(routes::platform::routes())
+        .merge(routes::billing::routes())
+        .merge(routes::licensing::routes())
+        .fallback(not_found);
 
     let app = Router::new()
         .route("/healthz", get(health))
         .nest("/api/v1", api)
+        .fallback(not_found)
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -219,15 +216,16 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     }))
 }
 
-/// Everything outside the ported auth/user slice answers this on Postgres.
-/// Explicit 501 beats a silent SQLite read or a misleading 404.
-async fn backend_not_ported() -> impl IntoResponse {
+/// The API has no route for this path on either backend. Kept explicit because
+/// Central's clients should see a 404, not a 501, when they call a path this
+/// service never served.
+async fn not_found() -> impl IntoResponse {
     (
-        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::NOT_FOUND,
         Json(serde_json::json!({
             "error": {
-                "code": "backend_not_ported",
-                "message": "this route is not available on the PostgreSQL backend yet; see docs/CENTRAL-POSTGRES-PORT.md"
+                "code": "not_found",
+                "message": "no such route"
             }
         })),
     )

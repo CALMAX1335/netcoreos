@@ -1,14 +1,15 @@
 # Central to PostgreSQL — port plan
 
-Status: **phases 1-3 landed and gated; billing and licensing remain.** A
-configured `NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
-Authentication, user management and the platform routes (businesses, routers,
-audit, support, settings, dashboard) are served by it for platform staff.
-Business-scope requests answer HTTP 501 `business_scope_not_ported` until the
-tenant pool lands; billing and licensing routes answer 501
-`backend_not_ported`. Unset, the service still runs the SQLite development
-backend, where the full HTTP and browser suites run. Do not call Central
-"Postgres-backed" as a product claim until phase 5 passes.
+Status: **phases 1-4 landed and gated; the tenant pool and browser suite
+remain.** A configured `NETCORE_CENTRAL_DATABASE_URL` switches the service to
+PostgreSQL. Authentication, user management, the platform routes (businesses,
+routers, audit, support, settings, dashboard), plans, licences, releases,
+invoices and payments are served by it for platform staff. Business-scope
+requests answer HTTP 501 `business_scope_not_ported` until the tenant pool
+lands; no business row is read through the BYPASSRLS connection in the
+meantime. Unset, the service still runs the SQLite development backend, where
+the full HTTP and browser suites run. Do not call Central "Postgres-backed" as
+a product claim until phase 5 passes.
 
 ## What already landed
 
@@ -92,7 +93,7 @@ seam is already async, so the driver fits the request path without
 `spawn_blocking`, and each query method reads rows into owned structs before
 returning, which keeps borrowed row lifetimes inside the driver call. One
 connection sits behind an async mutex for now, in `PgDb`. That serialises
-database access and is candidly not the final shape: phase 3 introduces the
+database access and is candidly not the final shape: phase 5 introduces the
 two pools described above (`netcore_platform`, `netcore_app`) with
 `deadpool-postgres` or an equivalent, and the mutex disappears.
 
@@ -125,7 +126,7 @@ Each phase ends green on the gate before the next starts.
    user listing, cross-tenant patch refused 404, session revoked on
    deactivation, login refused while disabled, owner password reset,
    self-service password change, logout revocation, audit rows written in
-   Postgres, and the 501 boundary for unported routes.
+   Postgres, and the 501 boundary in force at that time for unported routes.
 3. **Platform routes. Done for platform staff.** Businesses, routers, support,
    settings, audit and dashboard. Plans and licences live in the licensing
    module and follow in phase 4. Gate passed for this surface: business
@@ -134,14 +135,24 @@ Each phase ends green on the gate before the next starts.
    `smoke-central-pg.ps1`. Business-scope requests answer 501
    `business_scope_not_ported` until the `netcore_app` pool lands; they are
    not read through the BYPASSRLS connection in the meantime.
-4. **Billing and licensing. Next.** Invoices, manual payments, idempotency,
-   overpayment refusal, plans and licence issue/revoke. The payment path
-   keeps one transaction per confirmation; the idempotency unique key is per
-   tenant. Gate: replay returns the original receipt, second credit is
-   impossible, overpayment is 409, `mpesa_stk`/`paywave` remain 422.
-5. **Browser suite.** `npm run e2e:central` against a Postgres-backed Central;
-   licence download still verifies offline in `scripts/smoke-e2e.ps1`.
-   Gate: both Playwright suites green, zero console errors.
+4. **Billing and licensing. Done for platform staff.** Plans (create, list,
+   patch), licences (issue, list, detail, revoke, public key), releases,
+   invoices (issue, list, detail, void), payments (record, list), idempotent
+   replay and the manual-only refusal. Licences and payments each commit in one
+   transaction; invoice numbers are allocated under `pg_advisory_xact_lock`.
+   Gate passed in `smoke-central-pg.ps1`: invoice `PCI-2026-00001`,
+   balance 4000 after a 1000 payment, replay returns the original receipt,
+   overpayment 409, `mpesa_stk` 422, void refused when paid and honoured when
+   unpaid, licence signature 64 bytes of hex, public key 64 hex, business
+   detail shows one professional licence and one subscription, dashboard
+   `mrr=250000 outstanding=4000`, and every action present in the audit trail.
+5. **Tenant pool and browser suite. Next.** Introduce the `netcore_app` pool,
+   open a transaction per business request, `SET LOCAL netcore.business_id`
+   from `state.scope()`, and remove the `business_scope_not_ported` guard.
+   Then run `npm run e2e:central` against a Postgres-backed Central; licence
+   download still verifies offline in `scripts/smoke-e2e.ps1`. Gate: the
+   business-scope HTTP checks move from 501 to real scoped reads and writes,
+   both Playwright suites green, zero console errors.
 6. **CI and packaging.** The `console` job gets a `postgres:18` service and a
    `NETCORE_CENTRAL_DATABASE_URL`; the RLS job keeps its own database. Local
    Windows runs use a throwaway cluster like `scripts/test-postgres-rls.ps1`.
@@ -170,7 +181,7 @@ Each phase ends green on the gate before the next starts.
 cluster with the same binaries as `test-postgres-rls.ps1`, applies
 `0001_init.postgres.sql` and the role bootstrap as the administrator role,
 starts `netcore-central` with `NETCORE_CENTRAL_DATABASE_URL` and
-`NETCORE_CENTRAL_MIGRATE=0`, and drives the phase-2 and phase-3 surface. Ports and data
+`NETCORE_CENTRAL_MIGRATE=0`, and drives the phase-2 to phase-4 surface. Ports and data
 directories are temporary and removed on exit; the owner password, role
 password and token secret are generated per run. `pg_ctl start` goes through
 `System.Diagnostics.Process` without redirection because the postmaster

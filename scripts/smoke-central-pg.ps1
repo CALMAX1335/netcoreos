@@ -1,11 +1,11 @@
-# NetCore Central on PostgreSQL — phases 2-3 gate (Windows PowerShell).
+# NetCore Central on PostgreSQL — phases 2-4 gate (Windows PowerShell).
 #
-# Covers authentication and user management, plus the platform routes:
-# businesses, routers, audit, support tickets, settings and dashboard.
-# Business-scope requests answer 501 `business_scope_not_ported` until the
-# tenant pool lands. Billing and licensing routes still answer 501
-# `backend_not_ported`; this script proves both boundaries instead of hiding
-# them.
+# Covers authentication and user management, the platform routes (businesses,
+# routers, audit, support tickets, settings, dashboard) and licensing plus
+# billing (plans, licences, public key, invoices, manual payments, idempotency,
+# overpayment, void). Business-scope requests answer 501
+# `business_scope_not_ported` until the tenant pool lands; this script proves
+# that boundary instead of hiding it.
 #
 # Creates a throwaway PostgreSQL cluster with the official binaries (the same
 # ones test-postgres-rls.ps1 uses), applies the schema and bootstrap, starts
@@ -220,11 +220,9 @@ try {
     }
     "healthz                 ok  database=postgres"
 
-    $boundary = Error-Code { Call-Api GET "/plans" $null $null }
-    Expect-Status { Call-Api GET "/plans" $null $null } 501 "unported route"
-    if ($boundary -ne "backend_not_ported") {
-        throw "501 boundary returned error code '$boundary', expected backend_not_ported"
-    }
+    # Every Central route is merged on this backend now; an unknown path is a
+    # 404, not a 501 that would hide a typo.
+    Expect-Status { Call-Api GET "/no-such-route" $null $null } 404 "unknown path"
 
     Expect-Status { Call-Api POST "/auth/login" @{ username = "owner"; password = "wrong-password" } } 401 "wrong password"
 
@@ -354,24 +352,145 @@ try {
     if ($smokeSetting.value -ne "smoke-value") { throw "settings round-trip lost the value" }
     "settings                ok  round-trip"
 
+    # Licensing and billing on PostgreSQL.
+    $plan = Call-Api POST "/plans" @{
+        name = "PG Professional Monthly"; edition = "professional"
+        price_monthly_cents = 250000; price_quarterly_cents = 700000; price_annual_cents = 2500000
+        routers_max = 2; admins_max = 3; sms_included = 100
+    } $owner
+    $plans = Call-Api GET "/plans" $null $owner
+    if ($plans.plans.Count -ne 1) {
+        throw "plan list returned $($plans.plans.Count) rows, expected 1"
+    }
+    $null = Call-Api PATCH "/plans/$($plan.id)" @{ support_level = "priority" } $owner
+    $patchedPlan = (Call-Api GET "/plans" $null $owner).plans | Where-Object { $_.id -eq $plan.id }
+    if ($patchedPlan.support_level -ne "priority") { throw "plan patch did not persist" }
+    "plans                   ok  create, list, patch"
+
+    $invoice = Call-Api POST "/invoices" @{
+        business_id = $bizA.id; amount_cents = 5000; due_days = 14; description = "PG smoke invoice"
+    } $owner
+    if ($invoice.number -notmatch '^PCI-\d{4}-00001$') {
+        throw "invoice number '$($invoice.number)' is not the first of the year"
+    }
+    if ($invoice.balance_cents -ne 5000) { throw "fresh invoice balance is $($invoice.balance_cents)" }
+    "invoice issued          ok  $($invoice.number) balance=5000"
+
+    $key = "pg-smoke-payment-key-0001"
+    $pay = Call-Api POST "/invoices/$($invoice.id)/payments" @{
+        amount_cents = 1000; method = "cash"; idempotency_key = $key
+    } $owner
+    if ($pay.balance_cents -ne 4000) { throw "expected balance 4000 after payment, got $($pay.balance_cents)" }
+    if ($pay.replayed) { throw "the first payment reported a replay" }
+    $replay = Call-Api POST "/invoices/$($invoice.id)/payments" @{
+        amount_cents = 1000; method = "cash"; idempotency_key = $key
+    } $owner
+    if (-not $replay.replayed) { throw "idempotent replay was not reported as replayed" }
+    if ($replay.receipt_number -ne $pay.receipt_number) { throw "replay returned a different receipt" }
+    if ($replay.balance_cents -ne 4000) { throw "replay changed the balance" }
+    "payment and replay      ok  receipt=$($pay.receipt_number) balance=4000"
+
+    $ledger = Call-Api GET "/invoices/$($invoice.id)" $null $owner
+    if ($ledger.invoice.paid_cents -ne 1000) {
+        throw "invoice paid_cents is $($ledger.invoice.paid_cents), expected 1000"
+    }
+    if ($ledger.payments.Count -ne 1) {
+        throw "invoice reports $($ledger.payments.Count) payments, expected 1"
+    }
+    "invoice ledger          ok  paid_cents=1000 status=$($ledger.invoice.status)"
+
+    Expect-Status { Call-Api POST "/invoices/$($invoice.id)/payments" @{
+        amount_cents = 999999; method = "cash"; idempotency_key = "pg-smoke-overpay-0001"
+    } $owner } 409 "overpayment refusal"
+
+    $gatewayCode = Error-Code { Call-Api POST "/invoices/$($invoice.id)/payments" @{
+        amount_cents = 100; method = "mpesa_stk"; idempotency_key = "pg-smoke-gateway-0001"
+    } $owner }
+    if ($gatewayCode -ne "gateway_verification_required") {
+        throw "expected gateway_verification_required, got '$gatewayCode'"
+    }
+    "payment refusals        ok  overpay 409, gateway 422"
+
+    Expect-Status { Call-Api POST "/invoices/$($invoice.id)/void" $null $owner } 409 "void an invoice with payments"
+    $voidInvoice = Call-Api POST "/invoices" @{ business_id = $bizA.id; amount_cents = 2000 } $owner
+    $voided = Call-Api POST "/invoices/$($voidInvoice.id)/void" $null $owner
+    if ($voided.status -ne "void") { throw "void returned status '$($voided.status)'" }
+    $voidRead = Call-Api GET "/invoices/$($voidInvoice.id)" $null $owner
+    if ($voidRead.invoice.status -ne "void") { throw "void did not persist" }
+    "invoice void            ok  unpaid voided, paid refused"
+
+    $invoices = Call-Api GET "/invoices" $null $owner
+    if ($invoices.invoices.Count -ne 2) {
+        throw "invoice list returned $($invoices.invoices.Count) rows, expected 2"
+    }
+    $payments = Call-Api GET "/payments" $null $owner
+    if ($payments.payments.Count -ne 1) {
+        throw "payment list returned $($payments.payments.Count) rows, expected 1"
+    }
+    "invoice and pay lists   ok  2 invoices, 1 payment"
+
+    $license = Call-Api POST "/licenses" @{
+        business_id = $bizA.id; plan_id = $plan.id; billing_period = "monthly"
+    } $owner
+    $sig = $license.license.signature
+    if (-not $sig -or $sig.Length -ne 128) { throw "licence signature is not 64 bytes of hex" }
+    if ($license.license.claims.business_id -ne $bizA.id) {
+        throw "licence claims carry the wrong business"
+    }
+    $pub = Call-Api GET "/license-public-key" $null $owner
+    if ($pub.algorithm -ne "ed25519" -or $pub.public_key -notmatch '^[0-9a-f]{64}$') {
+        throw "license-public-key did not return ed25519 and 64 hex characters"
+    }
+    $licenses = Call-Api GET "/licenses?business_id=$($bizA.id)" $null $owner
+    if ($licenses.licenses.Count -ne 1) {
+        throw "licence list returned $($licenses.licenses.Count) rows, expected 1"
+    }
+    if ($licenses.licenses[0].edition -ne "professional") {
+        throw "licence list edition is '$($licenses.licenses[0].edition)'"
+    }
+    $licenceDetail = Call-Api GET "/licenses/$($license.license.id)" $null $owner
+    if ($licenceDetail.license.claims.plan_id -ne $plan.id) {
+        throw "licence detail carries the wrong plan"
+    }
+    "licence issued          ok  sig=64B, public key 64 hex, list and detail"
+
+    $licensed = Call-Api GET "/businesses/$($bizA.id)" $null $owner
+    if ($licensed.license.edition -ne "professional") {
+        throw "business detail licence edition is '$($licensed.license.edition)'"
+    }
+    if ($licensed.subscriptions.Count -ne 1) {
+        throw "business detail has $($licensed.subscriptions.Count) subscriptions, expected 1"
+    }
+    "business detail         ok  licence=professional subscriptions=1"
+
+    $null = Call-Api POST "/licenses/$($license.license.id)/revoke" $null $owner
+    $revoked = Call-Api GET "/licenses/$($license.license.id)" $null $owner
+    if ($revoked.license.status -ne "revoked") { throw "revoke did not persist" }
+    "licence revoke          ok  status=revoked"
+
     $dash = Call-Api GET "/dashboard" $null $owner
     if ($dash.businesses -ne 2) { throw "dashboard businesses=$($dash.businesses), expected 2" }
-    if ($dash.mrr_cents -ne 0) { throw "dashboard invented mrr=$($dash.mrr_cents)" }
-    if ($dash.outstanding_cents -ne 0) {
-        throw "dashboard invented outstanding=$($dash.outstanding_cents)"
+    if ($dash.active_subscriptions -ne 1) {
+        throw "dashboard active_subscriptions=$($dash.active_subscriptions), expected 1"
+    }
+    if ($dash.mrr_cents -ne 250000) { throw "dashboard mrr_cents=$($dash.mrr_cents), expected 250000" }
+    if ($dash.outstanding_cents -ne 4000) {
+        throw "dashboard outstanding_cents=$($dash.outstanding_cents), expected 4000"
     }
     if ($dash.open_tickets -ne 0) { throw "dashboard open_tickets=$($dash.open_tickets), expected 0" }
-    "dashboard               ok  businesses=2 mrr=0 outstanding=0"
+    "dashboard               ok  mrr=250000 outstanding=4000"
 
     $audit = Call-Api GET "/audit?limit=200" $null $owner
     $actions = $audit.entries | ForEach-Object { $_.action }
     foreach ($needed in @(
         "business.created", "business.updated", "business.status",
-        "support.ticket_opened", "settings.updated"
+        "support.ticket_opened", "settings.updated", "plan.created",
+        "invoice.issued", "invoice.payment_recorded", "invoice.voided",
+        "license.issued", "license.revoked"
     )) {
         if ($actions -notcontains $needed) { throw "audit log is missing $needed" }
     }
-    "audit trail             ok  platform actions present"
+    "audit trail             ok  platform and billing actions present"
 
     $auditSql = "SELECT COUNT(*) FROM audit_log WHERE action IN ('user.created','user.updated','auth.password_changed')"
     $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-t", "-A", "-c", $auditSql)

@@ -1,18 +1,16 @@
 //! PostgreSQL backend for NetCore Central.
 //!
-//! Phase 2 of the port: connection, schema application, owner seeding and the
-//! authentication and user-management queries. Platform routes are not served
-//! on this backend yet; `run()` builds a reduced router and answers 501 for
-//! everything outside auth and users.
-//!
-//! The service connects as the platform role (`BYPASSRLS`). That is required
-//! to authenticate a session before its tenant is known and to read platform
-//! accounts, whose `business_id` is NULL. Business-scoped routes move to the
-//! RLS role with `SET LOCAL netcore.business_id` in phases 3-4.
+//! Connection, schema application, owner seeding, authentication, users,
+//! platform operations, plans, licences and billing. The service connects as
+//! the platform role (`BYPASSRLS`). That is required to authenticate a session
+//! before its tenant is known and to read platform accounts, whose
+//! `business_id` is NULL. Business-scoped requests still answer 501: they must
+//! run as `netcore_app` with `SET LOCAL netcore.business_id`, and that pool
+//! lands in the next slice.
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use tokio::sync::Mutex;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls, Row};
@@ -448,6 +446,280 @@ impl PgDb {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Replace the active licence and keep the subscription in step, in one
+    /// transaction. Mirrors the SQLite path in `licensing::issue_license`.
+    pub async fn write_license(&self, w: &LicenseWrite<'_>) -> Result<(), CentralError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute(
+            "UPDATE licenses SET status = 'expired'
+             WHERE business_id = $1 AND status = 'active'",
+            &[&w.business_id],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO licenses
+             (id, business_id, plan_id, subscription_id, claims_json, signature,
+              issued_at, expires_at, status)
+             VALUES ($1, $2, $3, NULL, $4::text::jsonb, $5, $6, $7, 'active')",
+            &[
+                &w.id,
+                &w.business_id,
+                &w.plan_id,
+                &w.claims_json,
+                &w.signature,
+                &w.issued_at,
+                &w.expires_at,
+            ],
+        )
+        .await?;
+
+        let existing: Option<String> = tx
+            .query_opt(
+                "SELECT id FROM subscriptions WHERE business_id = $1 AND status = 'active'
+                 ORDER BY created_at DESC LIMIT 1",
+                &[&w.business_id],
+            )
+            .await?
+            .map(|r| r.get(0));
+        match existing {
+            Some(subscription_id) => {
+                tx.execute(
+                    "UPDATE subscriptions SET plan_id = $1, billing_period = $2,
+                     current_period_end = $3 WHERE id = $4",
+                    &[
+                        &w.plan_id,
+                        &w.billing_period,
+                        &w.period_end,
+                        &subscription_id,
+                    ],
+                )
+                .await?;
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO subscriptions
+                     (id, business_id, plan_id, status, billing_period, started_at, current_period_end)
+                     VALUES ($1, $2, $3, 'active', $4, $5, $6)",
+                    &[
+                        &uuid::Uuid::new_v4().to_string(),
+                        &w.business_id,
+                        &w.plan_id,
+                        &w.billing_period,
+                        &w.issued_at,
+                        &w.period_end,
+                    ],
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Allocate the next invoice number and insert the row in one transaction.
+    /// The advisory lock keeps the per-year sequence single-writer once this
+    /// runs behind a pool; today the connection mutex already serialises it.
+    pub async fn write_invoice(
+        &self,
+        w: &InvoiceWrite<'_>,
+        prefix: &str,
+    ) -> Result<String, CentralError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&prefix])
+            .await?;
+        let last: Option<String> = tx
+            .query_opt(
+                "SELECT number FROM platform_invoices WHERE number LIKE $1
+                 ORDER BY number DESC LIMIT 1",
+                &[&format!("{prefix}%")],
+            )
+            .await?
+            .map(|r| r.get(0));
+        let seq = last
+            .as_deref()
+            .and_then(|n| n.rsplit('-').next())
+            .and_then(|n| n.parse::<i64>().ok())
+            .unwrap_or(0)
+            + 1;
+        let number = format!("{prefix}{seq:05}");
+        tx.execute(
+            "INSERT INTO platform_invoices
+             (id, business_id, number, amount_cents, currency, status,
+              issue_date, due_date, paid_cents)
+             VALUES ($1, $2, $3, $4, $5, 'issued', $6, $7, 0)",
+            &[
+                &w.id,
+                &w.business_id,
+                &number,
+                &w.amount_cents,
+                &w.currency,
+                &w.issue_date,
+                &w.due_date,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(number)
+    }
+
+    /// Record one manual payment under a transaction. The invoice row is locked
+    /// before the balance is read, so two confirmations cannot both credit the
+    /// same balance. Idempotency is scoped to the invoice's business, matching
+    /// the schema's unique key.
+    pub async fn write_payment(
+        &self,
+        p: &PaymentWrite<'_>,
+    ) -> Result<PaymentOutcome, CentralError> {
+        let mut client = self.client.lock().await;
+        let tx = client.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT amount_cents, paid_cents, status, business_id
+                 FROM platform_invoices WHERE id = $1 FOR UPDATE",
+                &[&p.invoice_id],
+            )
+            .await?
+        else {
+            return Ok(PaymentOutcome::NotFound);
+        };
+        let amount: i64 = row.get(0);
+        let paid: i64 = row.get(1);
+        let status: String = row.get(2);
+        let business_id: String = row.get(3);
+
+        let existing = tx
+            .query_opt(
+                "SELECT receipt_number, invoice_id FROM platform_payments
+                 WHERE business_id = $1 AND idempotency_key = $2",
+                &[&business_id, &p.idempotency_key],
+            )
+            .await?;
+        if let Some(payment) = existing {
+            let receipt: String = payment.get(0);
+            let existing_invoice: String = payment.get(1);
+            tx.commit().await?;
+            return Ok(if existing_invoice == p.invoice_id {
+                PaymentOutcome::Replayed {
+                    receipt,
+                    balance: amount - paid,
+                }
+            } else {
+                PaymentOutcome::Rejected
+            });
+        }
+
+        if !["issued", "overdue"].contains(&status.as_str()) {
+            return Ok(PaymentOutcome::Rejected);
+        }
+        let balance = amount - paid;
+        if p.amount_cents > balance {
+            return Ok(PaymentOutcome::Rejected);
+        }
+        let new_paid = paid + p.amount_cents;
+        let new_status = if new_paid == amount { "paid" } else { &status };
+        tx.execute(
+            "INSERT INTO platform_payments
+             (id, business_id, invoice_id, amount_cents, method, status, gateway,
+              reference, idempotency_key, paid_at, receipt_number)
+             VALUES ($1, $2, $3, $4, $5, 'confirmed', 'manual', $6, $7, $8, $9)",
+            &[
+                &uuid::Uuid::new_v4().to_string(),
+                &business_id,
+                &p.invoice_id,
+                &p.amount_cents,
+                &p.method,
+                &p.reference,
+                &p.idempotency_key,
+                &p.now,
+                &p.receipt,
+            ],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE platform_invoices SET paid_cents = $1, status = $2 WHERE id = $3",
+            &[&new_paid, &new_status, &p.invoice_id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(PaymentOutcome::Recorded {
+            receipt: p.receipt.to_string(),
+            balance: amount - new_paid,
+        })
+    }
+
+    /// Void only an unpaid invoice, in one statement plus a read to explain a
+    /// miss. Mirrors the SQLite path.
+    pub async fn void_invoice(&self, id: &str) -> Result<VoidOutcome, CentralError> {
+        let client = self.client.lock().await;
+        let changed = client
+            .execute(
+                "UPDATE platform_invoices SET status = 'void'
+                 WHERE id = $1 AND paid_cents = 0",
+                &[&id],
+            )
+            .await?;
+        if changed > 0 {
+            return Ok(VoidOutcome::Voided);
+        }
+        let paid: Option<i64> = client
+            .query_opt(
+                "SELECT paid_cents FROM platform_invoices WHERE id = $1",
+                &[&id],
+            )
+            .await?
+            .map(|r| r.get(0));
+        Ok(match paid {
+            None => VoidOutcome::NotFound,
+            Some(_) => VoidOutcome::Paid,
+        })
+    }
+}
+
+pub struct LicenseWrite<'a> {
+    pub id: &'a str,
+    pub business_id: &'a str,
+    pub plan_id: &'a str,
+    pub claims_json: &'a str,
+    pub signature: &'a str,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub period_end: DateTime<Utc>,
+    pub billing_period: &'a str,
+}
+
+pub struct InvoiceWrite<'a> {
+    pub id: &'a str,
+    pub business_id: &'a str,
+    pub amount_cents: i64,
+    pub currency: &'a str,
+    pub issue_date: NaiveDate,
+    pub due_date: NaiveDate,
+}
+
+pub struct PaymentWrite<'a> {
+    pub invoice_id: &'a str,
+    pub amount_cents: i64,
+    pub method: &'a str,
+    pub reference: Option<&'a str>,
+    pub idempotency_key: &'a str,
+    pub receipt: &'a str,
+    pub now: DateTime<Utc>,
+}
+
+pub enum PaymentOutcome {
+    Recorded { receipt: String, balance: i64 },
+    Replayed { receipt: String, balance: i64 },
+    NotFound,
+    Rejected,
+}
+
+pub enum VoidOutcome {
+    Voided,
+    Paid,
+    NotFound,
 }
 
 fn user_row(r: tokio_postgres::Row) -> UserRow {

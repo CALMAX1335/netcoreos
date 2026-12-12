@@ -2,10 +2,10 @@
 --
 -- The service applies this under NETCORE_CENTRAL_MIGRATE=1, or an
 -- administrator applies it before the service starts. Authentication, user
--- management and the platform routes are served on this backend; billing,
--- licensing and business-scope requests are still ported. See
--- docs/CENTRAL-POSTGRES-PORT.md. Do not describe Central as fully
--- Postgres-backed until the browser suites run against it.
+-- management, platform operations, plans, licences and billing are served on
+-- this backend for platform staff; business-scope requests answer 501 until
+-- the tenant pool lands. See docs/CENTRAL-POSTGRES-PORT.md. Do not describe
+-- Central as fully Postgres-backed until the browser suites run against it.
 --
 -- Roles:
 --   netcore_app       — the service; subject to RLS

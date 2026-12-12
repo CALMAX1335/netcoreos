@@ -56,7 +56,7 @@ pub async fn license_public_key(
     })))
 }
 
-fn parse_edition(s: &str) -> Result<Edition, CentralError> {
+pub(crate) fn parse_edition(s: &str) -> Result<Edition, CentralError> {
     match s {
         "community" => Ok(Edition::Community),
         "professional" => Ok(Edition::Professional),
@@ -67,7 +67,7 @@ fn parse_edition(s: &str) -> Result<Edition, CentralError> {
     }
 }
 
-fn edition_str(e: Edition) -> &'static str {
+pub(crate) fn edition_str(e: Edition) -> &'static str {
     match e {
         Edition::Community => "community",
         Edition::Professional => "professional",
@@ -75,7 +75,7 @@ fn edition_str(e: Edition) -> &'static str {
     }
 }
 
-fn features_from_json(raw: &str) -> Vec<String> {
+pub(crate) fn features_from_json(raw: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
 }
 
@@ -83,6 +83,9 @@ pub async fn list_plans(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::list_plans(state, user).await;
+    }
     state.require(&user, Permission::ViewBilling)?;
     let rows = state.db.with_conn(|c| {
         let mut stmt = c.prepare(
@@ -117,25 +120,25 @@ pub async fn list_plans(
 }
 
 #[derive(Deserialize)]
-pub struct NewPlan {
-    name: String,
-    edition: String,
+pub(crate) struct NewPlan {
+    pub(crate) name: String,
+    pub(crate) edition: String,
     #[serde(default)]
-    price_monthly_cents: i64,
+    pub(crate) price_monthly_cents: i64,
     #[serde(default)]
-    price_quarterly_cents: i64,
+    pub(crate) price_quarterly_cents: i64,
     #[serde(default)]
-    price_annual_cents: i64,
+    pub(crate) price_annual_cents: i64,
     #[serde(default = "default_currency")]
-    currency: String,
-    routers_max: i64,
-    admins_max: i64,
+    pub(crate) currency: String,
+    pub(crate) routers_max: i64,
+    pub(crate) admins_max: i64,
     #[serde(default)]
-    sms_included: i64,
+    pub(crate) sms_included: i64,
     #[serde(default)]
-    features: Vec<String>,
+    pub(crate) features: Vec<String>,
     #[serde(default = "default_support")]
-    support_level: String,
+    pub(crate) support_level: String,
 }
 
 fn default_currency() -> String {
@@ -151,6 +154,9 @@ pub async fn create_plan(
     user: AuthUser,
     Json(req): Json<NewPlan>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::create_plan(state, user, req).await;
+    }
     state.require(&user, Permission::ManagePlans)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -223,15 +229,15 @@ pub async fn create_plan(
 }
 
 #[derive(Deserialize)]
-pub struct PlanPatch {
-    name: Option<String>,
-    price_monthly_cents: Option<i64>,
-    price_quarterly_cents: Option<i64>,
-    price_annual_cents: Option<i64>,
-    routers_max: Option<i64>,
-    admins_max: Option<i64>,
-    active: Option<bool>,
-    support_level: Option<String>,
+pub(crate) struct PlanPatch {
+    pub(crate) name: Option<String>,
+    pub(crate) price_monthly_cents: Option<i64>,
+    pub(crate) price_quarterly_cents: Option<i64>,
+    pub(crate) price_annual_cents: Option<i64>,
+    pub(crate) routers_max: Option<i64>,
+    pub(crate) admins_max: Option<i64>,
+    pub(crate) active: Option<bool>,
+    pub(crate) support_level: Option<String>,
 }
 
 pub async fn patch_plan(
@@ -240,6 +246,9 @@ pub async fn patch_plan(
     Path(id): Path<String>,
     Json(req): Json<PlanPatch>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::patch_plan(state, user, id, req).await;
+    }
     state.require(&user, Permission::ManagePlans)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -300,9 +309,9 @@ pub async fn patch_plan(
 }
 
 #[derive(Deserialize)]
-pub struct LicenseQuery {
-    business_id: Option<String>,
-    status: Option<String>,
+pub(crate) struct LicenseQuery {
+    pub(crate) business_id: Option<String>,
+    pub(crate) status: Option<String>,
 }
 
 pub async fn list_licenses(
@@ -310,6 +319,9 @@ pub async fn list_licenses(
     user: AuthUser,
     Query(q): Query<LicenseQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::list_licenses(state, user, q).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     let scope = state.scope(&user)?;
     let business = match (&scope, q.business_id) {
@@ -356,6 +368,9 @@ pub async fn get_license(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::get_license(state, user, id).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     let row = state.db.with_conn(|c| {
         c.query_row(
@@ -392,17 +407,17 @@ pub async fn get_license(
 }
 
 #[derive(Deserialize)]
-pub struct IssueRequest {
-    business_id: String,
-    plan_id: String,
-    billing_period: String,
+pub(crate) struct IssueRequest {
+    pub(crate) business_id: String,
+    pub(crate) plan_id: String,
+    pub(crate) billing_period: String,
     /// Overrides the period-derived expiry. `null` means no expiry (lifetime).
-    expires_in_days: Option<i64>,
-    routers_max: Option<u32>,
-    admins_max: Option<u32>,
-    grace_days: Option<u32>,
+    pub(crate) expires_in_days: Option<i64>,
+    pub(crate) routers_max: Option<u32>,
+    pub(crate) admins_max: Option<u32>,
+    pub(crate) grace_days: Option<u32>,
     /// Extra modules to grant; must belong to the plan's edition.
-    features: Option<Vec<String>>,
+    pub(crate) features: Option<Vec<String>>,
 }
 
 pub async fn issue_license(
@@ -410,6 +425,9 @@ pub async fn issue_license(
     user: AuthUser,
     Json(req): Json<IssueRequest>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::issue_license(state, user, req).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -641,6 +659,9 @@ pub async fn revoke_license(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::revoke_license(state, user, id).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -666,6 +687,9 @@ pub async fn list_releases(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::list_releases(state, user).await;
+    }
     state.require(&user, Permission::ViewMonitoring)?;
     let rows = state.db.with_conn(|c| {
         let mut stmt = c.prepare(
@@ -691,11 +715,11 @@ pub async fn list_releases(
 }
 
 #[derive(Deserialize)]
-pub struct NewRelease {
-    version: String,
-    channel: String,
-    notes: Option<String>,
-    manifest_url: Option<String>,
+pub(crate) struct NewRelease {
+    pub(crate) version: String,
+    pub(crate) channel: String,
+    pub(crate) notes: Option<String>,
+    pub(crate) manifest_url: Option<String>,
 }
 
 pub async fn create_release(
@@ -703,6 +727,9 @@ pub async fn create_release(
     user: AuthUser,
     Json(req): Json<NewRelease>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::licensing_pg::create_release(state, user, req).await;
+    }
     state.require(&user, Permission::ManageReleases)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(

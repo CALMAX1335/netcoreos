@@ -109,9 +109,9 @@ one from the console. Change it after signing in.
 
 The development build applies the SQLite schema and defaults to SQLite.
 Setting `NETCORE_CENTRAL_DATABASE_URL` switches authentication, user
-management and the platform routes to PostgreSQL; billing, licensing and
-business-scope requests answer 501 on that backend until the port phases
-complete. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on boot,
+management, platform operations, plans, licences and billing to PostgreSQL;
+business-scope requests answer 501 on that backend until the tenant pool
+lands. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on boot,
 which needs DDL rights; leave it off in production and apply the migration
 with an administrator role.
 

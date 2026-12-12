@@ -28,11 +28,11 @@ pub fn routes() -> Router<AppState> {
 }
 
 #[derive(Deserialize)]
-pub struct InvoiceQuery {
-    status: Option<String>,
-    business_id: Option<String>,
+pub(crate) struct InvoiceQuery {
+    pub(crate) status: Option<String>,
+    pub(crate) business_id: Option<String>,
     #[serde(flatten)]
-    page: Page,
+    pub(crate) page: Page,
 }
 
 pub async fn list_invoices(
@@ -40,6 +40,9 @@ pub async fn list_invoices(
     user: AuthUser,
     Query(q): Query<InvoiceQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::list_invoices(state, user, q).await;
+    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
@@ -89,6 +92,9 @@ pub async fn get_invoice(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::get_invoice(state, user, id).await;
+    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
 
@@ -161,12 +167,12 @@ pub async fn get_invoice(
 }
 
 #[derive(Deserialize)]
-pub struct NewInvoice {
-    business_id: String,
-    amount_cents: i64,
-    currency: Option<String>,
-    due_days: Option<i64>,
-    description: Option<String>,
+pub(crate) struct NewInvoice {
+    pub(crate) business_id: String,
+    pub(crate) amount_cents: i64,
+    pub(crate) currency: Option<String>,
+    pub(crate) due_days: Option<i64>,
+    pub(crate) description: Option<String>,
 }
 
 pub async fn create_invoice(
@@ -174,6 +180,9 @@ pub async fn create_invoice(
     user: AuthUser,
     Json(req): Json<NewInvoice>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::create_invoice(state, user, req).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -276,12 +285,12 @@ pub async fn create_invoice(
 }
 
 #[derive(Deserialize)]
-pub struct NewPayment {
-    amount_cents: i64,
-    method: String,
-    reference: Option<String>,
-    idempotency_key: String,
-    note: Option<String>,
+pub(crate) struct NewPayment {
+    pub(crate) amount_cents: i64,
+    pub(crate) method: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) idempotency_key: String,
+    pub(crate) note: Option<String>,
 }
 
 /// Record a manually verified payment from an ISP.
@@ -296,6 +305,9 @@ pub async fn record_payment(
     Path(id): Path<String>,
     Json(req): Json<NewPayment>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::record_payment(state, user, id, req).await;
+    }
     state.require(&user, Permission::RecordPayments)?;
     if req.amount_cents <= 0 {
         return Err(CentralError::Api(ApiError::validation(
@@ -454,6 +466,9 @@ pub async fn void_invoice(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::void_invoice(state, user, id).await;
+    }
     state.require(&user, Permission::ManageLicenses)?;
     if state.scope(&user)?.is_some() {
         return Err(CentralError::Api(ApiError::forbidden(
@@ -491,10 +506,10 @@ pub async fn void_invoice(
 }
 
 #[derive(Deserialize)]
-pub struct PaymentQuery {
-    business_id: Option<String>,
+pub(crate) struct PaymentQuery {
+    pub(crate) business_id: Option<String>,
     #[serde(flatten)]
-    page: Page,
+    pub(crate) page: Page,
 }
 
 pub async fn list_payments(
@@ -502,6 +517,9 @@ pub async fn list_payments(
     user: AuthUser,
     Query(q): Query<PaymentQuery>,
 ) -> Result<Json<Value>, CentralError> {
+    if state.pg.is_some() {
+        return super::billing_pg::list_payments(state, user, q).await;
+    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
