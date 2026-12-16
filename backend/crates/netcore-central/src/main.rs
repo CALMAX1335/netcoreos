@@ -44,6 +44,10 @@ pub struct CentralConfig {
     /// `NETCORE_CENTRAL_DATABASE_URL`. Absent means SQLite, the current
     /// development backend. A configured URL never falls back silently.
     pub database_url: Option<String>,
+    /// `NETCORE_CENTRAL_APP_DATABASE_URL`. Optional second login for the
+    /// tenant connection. Absent means the main URL with `SET ROLE
+    /// netcore_app`, which needs a role grant.
+    pub app_database_url: Option<String>,
     /// `NETCORE_CENTRAL_MIGRATE=1`. Applies the Postgres schema on boot.
     /// Off by default: a deployment applies migrations deliberately with an
     /// administrator role. SQLite always migrates on boot.
@@ -132,7 +136,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // SQLite; an unreachable database fails startup.
     let (db, pg) = match cfg.database_url.as_deref() {
         Some(url) => {
-            let pg = PgDb::connect(url).await?;
+            let pg = PgDb::connect(url, cfg.app_database_url.as_deref()).await?;
             if cfg.migrate {
                 pg.apply_schema().await?;
             }
@@ -157,8 +161,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if pg.is_some() {
-        tracing::warn!(
-            "PostgreSQL backend: all Central routes are wired for platform staff; business-scope requests answer 501 until the tenant pool lands"
+        tracing::info!(
+            "PostgreSQL backend: platform connection serves staff; tenant requests run as netcore_app under row-level security"
         );
     }
 
@@ -276,6 +280,24 @@ impl CentralConfig {
                 ));
             }
         }
+        let app_database_url = std::env::var("NETCORE_CENTRAL_APP_DATABASE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(url) = &app_database_url {
+            if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+                return Err(CentralError::Config(
+                    "NETCORE_CENTRAL_APP_DATABASE_URL must be a postgres:// or postgresql:// URL"
+                        .into(),
+                ));
+            }
+            if database_url.is_none() {
+                return Err(CentralError::Config(
+                    "NETCORE_CENTRAL_APP_DATABASE_URL is set without NETCORE_CENTRAL_DATABASE_URL"
+                        .into(),
+                ));
+            }
+        }
 
         Ok(Self {
             bind: std::env::var("NETCORE_BIND").unwrap_or_else(|_| "127.0.0.1:9090".into()),
@@ -289,6 +311,7 @@ impl CentralConfig {
             dev_mode,
             version: env!("CARGO_PKG_VERSION").to_string(),
             database_url,
+            app_database_url,
             migrate: std::env::var("NETCORE_CENTRAL_MIGRATE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),

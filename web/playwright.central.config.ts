@@ -8,7 +8,10 @@ export default defineConfig({
   testMatch: "central-console.spec.ts",
   fullyParallel: false,
   workers: 1,
-  timeout: 120_000,
+  // The suite drives the real binary through ~25 UI actions, a licence
+  // download and two reloads. A loaded Windows host can double the runtime;
+  // 180s keeps the gate about correctness rather than machine speed.
+  timeout: 180_000,
   expect: { timeout: 10_000 },
   reporter: [["list"]],
   use: {

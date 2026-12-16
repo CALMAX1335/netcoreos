@@ -1,9 +1,10 @@
 //! Platform invoicing on the PostgreSQL backend.
 //!
-//! Platform staff only for now; business-scope requests answer 501 until the
-//! tenant pool lands. The manual-payment rules are unchanged: electronic
-//! methods are refused with 422, overpayment with 409, and an idempotency key
-//! replays its original receipt.
+//! Platform staff issue and void invoices on the platform connection;
+//! business sessions read their own invoices and pay their own through the
+//! tenant connection under row-level security. The manual-payment rules are
+//! unchanged: electronic methods are refused with 422, overpayment with 409,
+//! and an idempotency key replays its original receipt.
 
 use axum::Json;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
@@ -36,22 +37,26 @@ pub async fn list_invoices(
     q: InvoiceQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewBilling)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
     let status = q.status.as_deref();
-    let business = q.business_id.as_deref();
+    let business = match &scope {
+        Some(id) => Some(id.as_str()),
+        None => q.business_id.as_deref(),
+    };
 
-    let rows = pg_of(&state)
-        .query(
-            "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
-                    i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
-             FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
-             WHERE ($1::text IS NULL OR i.status = $1)
-               AND ($2::text IS NULL OR i.business_id = $2)
-             ORDER BY i.created_at DESC LIMIT $3 OFFSET $4",
-            &[&status, &business, &limit, &offset],
-        )
-        .await?;
+    let sql = "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
+                      i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
+               FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
+               WHERE ($1::text IS NULL OR i.status = $1)
+                 AND ($2::text IS NULL OR i.business_id = $2)
+               ORDER BY i.created_at DESC LIMIT $3 OFFSET $4";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&status, &business, &limit, &offset];
+    let rows = match &scope {
+        None => pg_of(&state).query(sql, &params).await?,
+        Some(id) => pg_of(&state).tenant_query(id, sql, &params).await?,
+    };
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -84,18 +89,19 @@ pub async fn get_invoice(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewBilling)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
+    let business = scope.as_deref();
 
-    let Some(r) = pg_of(&state)
-        .query_opt(
-            "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
-                    i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
-             FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
-             WHERE i.id = $1",
-            &[&id],
-        )
-        .await?
-    else {
+    let sql = "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
+                      i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
+               FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
+               WHERE i.id = $1 AND ($2::text IS NULL OR i.business_id = $2)";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&id, &business];
+    let fetched = match &scope {
+        None => pg_of(&state).query_opt(sql, &params).await?,
+        Some(biz) => pg_of(&state).tenant_query_opt(biz, sql, &params).await?,
+    };
+    let Some(r) = fetched else {
         return Err(CentralError::Api(ApiError::not_found("invoice not found")));
     };
     let amount: i64 = r.get(4);
@@ -115,27 +121,34 @@ pub async fn get_invoice(
         "created_at": ts(&r, 10),
     });
 
-    let payments = pg_of(&state)
-        .query(
-            "SELECT id, amount_cents, method, status, gateway, reference, paid_at, receipt_number
-             FROM platform_payments WHERE invoice_id = $1 ORDER BY paid_at",
-            &[&id],
-        )
-        .await?
-        .into_iter()
-        .map(|p| {
-            json!({
-                "id": p.get::<_, String>(0),
-                "amount_cents": p.get::<_, i64>(1),
-                "method": p.get::<_, String>(2),
-                "status": p.get::<_, String>(3),
-                "gateway": p.get::<_, Option<String>>(4),
-                "reference": p.get::<_, Option<String>>(5),
-                "paid_at": ts(&p, 6),
-                "receipt_number": p.get::<_, String>(7),
-            })
+    let payments_sql =
+        "SELECT id, amount_cents, method, status, gateway, reference, paid_at, receipt_number
+         FROM platform_payments
+         WHERE invoice_id = $1 AND ($2::text IS NULL OR business_id = $2)
+         ORDER BY paid_at";
+    let payment_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&id, &business];
+    let payments = match &scope {
+        None => pg_of(&state).query(payments_sql, &payment_params).await?,
+        Some(biz) => {
+            pg_of(&state)
+                .tenant_query(biz, payments_sql, &payment_params)
+                .await?
+        }
+    }
+    .into_iter()
+    .map(|p| {
+        json!({
+            "id": p.get::<_, String>(0),
+            "amount_cents": p.get::<_, i64>(1),
+            "method": p.get::<_, String>(2),
+            "status": p.get::<_, String>(3),
+            "gateway": p.get::<_, Option<String>>(4),
+            "reference": p.get::<_, Option<String>>(5),
+            "paid_at": ts(&p, 6),
+            "receipt_number": p.get::<_, String>(7),
         })
-        .collect::<Vec<_>>();
+    })
+    .collect::<Vec<_>>();
 
     Ok(Json(json!({ "invoice": invoice, "payments": payments })))
 }
@@ -146,7 +159,7 @@ pub async fn create_invoice(
     req: NewInvoice,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     if req.amount_cents <= 0 {
         return Err(CentralError::Api(ApiError::validation(
             "amount must be positive",
@@ -237,41 +250,48 @@ pub async fn record_payment(
         )));
     }
 
-    let Some(owner) = pg_of(&state)
-        .query_opt(
-            "SELECT business_id FROM platform_invoices WHERE id = $1",
-            &[&id],
-        )
-        .await?
-        .map(|r| r.get::<_, String>(0))
-    else {
-        return Err(CentralError::Api(ApiError::not_found("invoice not found")));
-    };
-    state.assert_in_scope(&user, &owner)?;
-
+    let scope = state.scope(&user)?;
     let receipt = format!(
         "PCR-{}-{}",
         Utc::now().format("%Y%m%d"),
         &uuid::Uuid::new_v4().to_string()[..8]
     );
-    let outcome = pg_of(&state)
-        .write_payment(&PaymentWrite {
-            invoice_id: &id,
-            amount_cents: req.amount_cents,
-            method: &method,
-            reference: req.reference.as_deref(),
-            idempotency_key: &key,
-            receipt: &receipt,
-            now: Utc::now(),
-        })
-        .await?;
+    let write = PaymentWrite {
+        invoice_id: &id,
+        amount_cents: req.amount_cents,
+        method: &method,
+        reference: req.reference.as_deref(),
+        idempotency_key: &key,
+        receipt: &receipt,
+        now: Utc::now(),
+    };
+    let (outcome, audit_business) = match &scope {
+        None => {
+            let Some(owner) = pg_of(&state)
+                .query_opt(
+                    "SELECT business_id FROM platform_invoices WHERE id = $1",
+                    &[&id],
+                )
+                .await?
+                .map(|r| r.get::<_, String>(0))
+            else {
+                return Err(CentralError::Api(ApiError::not_found("invoice not found")));
+            };
+            state.assert_in_scope(&user, &owner)?;
+            (pg_of(&state).write_payment(&write).await?, owner)
+        }
+        Some(biz) => (
+            pg_of(&state).tenant_write_payment(biz, &write).await?,
+            biz.clone(),
+        ),
+    };
 
     match outcome {
         PaymentOutcome::Recorded { receipt, balance } => {
             state
                 .audit_pg(
                     Some(&user),
-                    None,
+                    Some(&audit_business),
                     "invoice.payment_recorded",
                     Some(&id),
                     Some(&format!("{receipt} {} cents", req.amount_cents)),
@@ -306,7 +326,7 @@ pub async fn void_invoice(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     match pg_of(&state).void_invoice(&id).await? {
         VoidOutcome::Voided => {
             state
@@ -327,22 +347,25 @@ pub async fn list_payments(
     q: PaymentQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewBilling)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
-    let business = q.business_id.as_deref();
+    let business = match &scope {
+        Some(id) => Some(id.as_str()),
+        None => q.business_id.as_deref(),
+    };
 
-    let rows = pg_of(&state)
-        .query(
-            "SELECT p.id, p.business_id, b.name, p.invoice_id, i.number, p.amount_cents,
-                    p.method, p.reference, p.paid_at, p.receipt_number
-             FROM platform_payments p
-             JOIN businesses b ON b.id = p.business_id
-             JOIN platform_invoices i ON i.id = p.invoice_id
-             WHERE ($1::text IS NULL OR p.business_id = $1)
-             ORDER BY p.paid_at DESC LIMIT $2 OFFSET $3",
-            &[&business, &limit, &offset],
-        )
-        .await?;
+    let sql = "SELECT p.id, p.business_id, b.name, p.invoice_id, i.number, p.amount_cents,
+                      p.method, p.reference, p.paid_at, p.receipt_number
+               FROM platform_payments p
+               JOIN businesses b ON b.id = p.business_id
+               JOIN platform_invoices i ON i.id = p.invoice_id
+               WHERE ($1::text IS NULL OR p.business_id = $1)
+               ORDER BY p.paid_at DESC LIMIT $2 OFFSET $3";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&business, &limit, &offset];
+    let rows = match &scope {
+        None => pg_of(&state).query(sql, &params).await?,
+        Some(id) => pg_of(&state).tenant_query(id, sql, &params).await?,
+    };
     let rows = rows
         .into_iter()
         .map(|r| {

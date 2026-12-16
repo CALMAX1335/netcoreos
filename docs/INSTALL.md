@@ -108,12 +108,23 @@ On first start Central creates an `owner` account. Set
 one from the console. Change it after signing in.
 
 The development build applies the SQLite schema and defaults to SQLite.
-Setting `NETCORE_CENTRAL_DATABASE_URL` switches authentication, user
-management, platform operations, plans, licences and billing to PostgreSQL;
-business-scope requests answer 501 on that backend until the tenant pool
-lands. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on boot,
-which needs DDL rights; leave it off in production and apply the migration
-with an administrator role.
+Setting `NETCORE_CENTRAL_DATABASE_URL` switches the whole service to
+PostgreSQL: authentication, user management, platform operations, plans,
+licences, billing, and the business-scoped reads and writes those roles can
+reach. Platform staff run on the login in that URL, which needs `BYPASSRLS`.
+Business sessions run on a second connection that must be `netcore_app`, the
+role the row-level policies are written for. Grant membership once:
+
+```sql
+GRANT netcore_app TO netcore_platform;   -- one direction only
+```
+
+or set `NETCORE_CENTRAL_APP_DATABASE_URL` to a dedicated `netcore_app` login
+instead. Central verifies `current_user` at startup and refuses to start if the
+tenant connection is not `netcore_app` — it will not serve business data on the
+platform connection. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on
+boot, which needs DDL rights; leave it off in production and apply the
+migration with an administrator role.
 
 The PostgreSQL schema and its row-level security are proven separately:
 `scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies
@@ -126,9 +137,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rl
   -PgBin C:\path\to\pgsql\bin
 ```
 
-`scripts/smoke-central-pg.ps1` does the same and then drives the ported HTTP
-surface against the real binary. Do not call Central Postgres-backed until
-the full product suites run against it.
+`scripts/smoke-central-pg.ps1` does the same and then drives the full HTTP
+surface against the real binary, including a business paying its own invoice
+and being refused another tenant's. `-Playwright -Paid` additionally runs both
+browser suites with Central on PostgreSQL. Remaining limits: the connection
+uses `NoTls`, there is one connection per role rather than a pool, and the CI
+job has not run here. See `docs/CENTRAL-POSTGRES-PORT.md`.
 
 To check Central's HTTP flow end to end, run the smoke test. It starts a
 throwaway instance on port 19090 with a deterministic signing key, creates a

@@ -1,12 +1,14 @@
 //! PostgreSQL backend for NetCore Central.
 //!
 //! Connection, schema application, owner seeding, authentication, users,
-//! platform operations, plans, licences and billing. The service connects as
-//! the platform role (`BYPASSRLS`). That is required to authenticate a session
-//! before its tenant is known and to read platform accounts, whose
-//! `business_id` is NULL. Business-scoped requests still answer 501: they must
-//! run as `netcore_app` with `SET LOCAL netcore.business_id`, and that pool
-//! lands in the next slice.
+//! platform operations, plans, licences and billing. The service holds two
+//! connections. The platform connection logs in as the `BYPASSRLS` role: that
+//! is required to authenticate a session before its tenant is known and to
+//! serve platform staff. The tenant connection switches to `netcore_app`, the
+//! role row-level security is written for, and every business-scoped query
+//! runs inside a transaction that sets `netcore.business_id` first. The
+//! setting is transaction-local, so it cannot leak into the next request on
+//! the shared connection.
 
 use std::sync::Arc;
 
@@ -26,7 +28,10 @@ const CONNECT_ATTEMPTS: u32 = 10;
 
 #[derive(Clone)]
 pub struct PgDb {
+    /// Platform staff operations. Logs in as the `BYPASSRLS` role.
     client: Arc<Mutex<Client>>,
+    /// Tenant operations. Runs as `netcore_app`; row-level security applies.
+    tenant: Arc<Mutex<Client>>,
 }
 
 pub struct LoginRow {
@@ -48,34 +53,36 @@ pub struct UserRow {
 }
 
 impl PgDb {
-    pub async fn connect(url: &str) -> Result<Self, CentralError> {
-        let mut last_error = None;
-        for attempt in 0..CONNECT_ATTEMPTS {
-            match tokio_postgres::connect(url, NoTls).await {
-                Ok((client, connection)) => {
-                    tokio::spawn(async move {
-                        if let Err(e) = connection.await {
-                            tracing::error!(error = %e, "postgres connection closed");
-                        }
-                    });
-                    return Ok(Self {
-                        client: Arc::new(Mutex::new(client)),
-                    });
-                }
-                Err(e) => {
-                    last_error = Some(e);
-                    if attempt + 1 < CONNECT_ATTEMPTS {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    }
-                }
-            }
+    /// Open the platform connection and the tenant connection. When
+    /// `app_url` is absent the tenant connection reuses `url` and switches to
+    /// `netcore_app`; that requires a role grant, never a shared superuser.
+    /// A failed tenant connection fails startup: serving business sessions on
+    /// the BYPASSRLS connection is the one thing this service must not do.
+    pub async fn connect(url: &str, app_url: Option<&str>) -> Result<Self, CentralError> {
+        let client = connect_client(url).await?;
+        let tenant = connect_client(app_url.unwrap_or(url)).await?;
+        tenant
+            .batch_execute("SET ROLE netcore_app")
+            .await
+            .map_err(|e| {
+                CentralError::Config(format!(
+                    "tenant role unavailable: {e}; grant netcore_app to the service role or set NETCORE_CENTRAL_APP_DATABASE_URL to a netcore_app login"
+                ))
+            })?;
+        let current: String = tenant
+            .query_one("SELECT current_user::text", &[])
+            .await
+            .map(|r| r.get(0))
+            .map_err(|e| CentralError::Config(format!("tenant role check failed: {e}")))?;
+        if current != "netcore_app" {
+            return Err(CentralError::Config(format!(
+                "tenant connection runs as '{current}', expected netcore_app"
+            )));
         }
-        Err(CentralError::Config(format!(
-            "postgres connection failed: {}",
-            last_error
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".into())
-        )))
+        Ok(Self {
+            client: Arc::new(Mutex::new(client)),
+            tenant: Arc::new(Mutex::new(tenant)),
+        })
     }
 
     /// The schema is written with `IF NOT EXISTS` and idempotent seeds, so it
@@ -172,13 +179,15 @@ impl PgDb {
         Ok(())
     }
 
+    /// The caller's own business, read through the tenant connection: the
+    /// row-level policy is the second check behind the token's tenant claim.
     pub async fn business_summary(
         &self,
         business_id: &str,
     ) -> Result<Option<(String, String, String)>, CentralError> {
-        let client = self.client.lock().await;
-        let row = client
-            .query_opt(
+        let row = self
+            .tenant_query_opt(
+                business_id,
                 "SELECT id, name, status FROM businesses WHERE id = $1",
                 &[&business_id],
             )
@@ -216,18 +225,26 @@ impl PgDb {
         Ok(())
     }
 
-    pub async fn list_users(&self) -> Result<Vec<UserRow>, CentralError> {
-        let client = self.client.lock().await;
-        let rows = client
-            .query(
-                "SELECT id, username, role, active, business_id, created_at, last_login_at
-                 FROM users ORDER BY created_at",
-                &[],
-            )
-            .await?;
+    /// List users. Platform staff read every account on the platform
+    /// connection. A business session passes its id and reads through the
+    /// tenant connection, where the `users` row-level policy is the filter;
+    /// the handler keeps a redundant service-side check as well.
+    pub async fn list_users(&self, business: Option<&str>) -> Result<Vec<UserRow>, CentralError> {
+        const SQL: &str =
+            "SELECT id, username, role, active, business_id, created_at, last_login_at
+             FROM users ORDER BY created_at";
+        let rows = match business {
+            None => {
+                let client = self.client.lock().await;
+                client.query(SQL, &[]).await?
+            }
+            Some(id) => self.tenant_query(id, SQL, &[]).await?,
+        };
         Ok(rows.into_iter().map(user_row).collect())
     }
 
+    /// Insert a user. A business account is inserted through the tenant
+    /// connection; platform accounts use the platform connection.
     pub async fn insert_user(
         &self,
         id: &str,
@@ -236,29 +253,32 @@ impl PgDb {
         hash: &str,
         role: &str,
     ) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
-        client
-            .execute(
-                "INSERT INTO users
-                 (id, business_id, username, password_hash, role, active, created_at)
-                 VALUES ($1, $2, $3, $4, $5, TRUE, now())",
-                &[&id, &business_id, &username, &hash, &role],
-            )
-            .await?;
+        self.scoped_execute(
+            business_id,
+            "INSERT INTO users
+             (id, business_id, username, password_hash, role, active, created_at)
+             VALUES ($1, $2, $3, $4, $5, TRUE, now())",
+            &[&id, &business_id, &username, &hash, &role],
+        )
+        .await?;
         Ok(())
     }
 
+    /// Read a user's business, role and state. A named business reads through
+    /// the tenant connection, so another tenant's user is simply absent.
     pub async fn user_scope(
         &self,
         user_id: &str,
+        business: Option<&str>,
     ) -> Result<Option<(Option<String>, String, bool)>, CentralError> {
-        let client = self.client.lock().await;
-        let row = client
-            .query_opt(
-                "SELECT business_id, role, active FROM users WHERE id = $1",
-                &[&user_id],
-            )
-            .await?;
+        const SQL: &str = "SELECT business_id, role, active FROM users WHERE id = $1";
+        let row = match business {
+            None => {
+                let client = self.client.lock().await;
+                client.query_opt(SQL, &[&user_id]).await?
+            }
+            Some(id) => self.tenant_query_opt(id, SQL, &[&user_id]).await?,
+        };
         Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
     }
 
@@ -274,44 +294,92 @@ impl PgDb {
         Ok(row.get(0))
     }
 
-    pub async fn set_user_active(&self, user_id: &str, active: bool) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
-        client
-            .execute(
-                "UPDATE users SET active = $1 WHERE id = $2",
-                &[&active, &user_id],
-            )
-            .await?;
+    /// Execute as the tenant role when a business is named, otherwise on the
+    /// platform connection. User-management writes serve both audiences and
+    /// use this instead of choosing a connection at the call site.
+    async fn scoped_execute(
+        &self,
+        business: Option<&str>,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, CentralError> {
+        match business {
+            Some(id) => self.tenant_execute(id, sql, params).await,
+            None => self.execute(sql, params).await,
+        }
+    }
+
+    pub async fn set_user_active(
+        &self,
+        user_id: &str,
+        active: bool,
+        business: Option<&str>,
+    ) -> Result<(), CentralError> {
+        self.scoped_execute(
+            business,
+            "UPDATE users SET active = $1 WHERE id = $2",
+            &[&active, &user_id],
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn revoke_user_sessions(&self, user_id: &str) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
-        client
-            .execute(
-                "UPDATE sessions SET revoked = TRUE WHERE user_id = $1",
-                &[&user_id],
-            )
-            .await?;
+    pub async fn revoke_user_sessions(
+        &self,
+        user_id: &str,
+        business: Option<&str>,
+    ) -> Result<(), CentralError> {
+        self.scoped_execute(
+            business,
+            "UPDATE sessions SET revoked = TRUE WHERE user_id = $1",
+            &[&user_id],
+        )
+        .await?;
         Ok(())
     }
 
-    pub async fn set_user_role(&self, user_id: &str, role: &str) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
-        client
-            .execute(
-                "UPDATE users SET role = $1 WHERE id = $2",
-                &[&role, &user_id],
-            )
-            .await?;
+    pub async fn set_user_role(
+        &self,
+        user_id: &str,
+        role: &str,
+        business: Option<&str>,
+    ) -> Result<(), CentralError> {
+        self.scoped_execute(
+            business,
+            "UPDATE users SET role = $1 WHERE id = $2",
+            &[&role, &user_id],
+        )
+        .await?;
         Ok(())
     }
 
+    /// Reset a password and revoke that user's sessions in one transaction.
+    /// A named business runs the pair on the tenant connection so row-level
+    /// security covers the target.
     pub async fn reset_user_password(
         &self,
         user_id: &str,
         new_hash: &str,
+        business: Option<&str>,
     ) -> Result<(), CentralError> {
+        if let Some(id) = business {
+            let mut client = self.tenant.lock().await;
+            let tx = client.transaction().await?;
+            tx.query_one("SELECT set_config('netcore.business_id', $1, true)", &[&id])
+                .await?;
+            tx.execute(
+                "UPDATE users SET password_hash = $1 WHERE id = $2",
+                &[&new_hash, &user_id],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE sessions SET revoked = TRUE WHERE user_id = $1",
+                &[&user_id],
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
         tx.execute(
@@ -428,6 +496,82 @@ impl PgDb {
     ) -> Result<u64, CentralError> {
         let client = self.client.lock().await;
         Ok(client.execute(sql, params).await?)
+    }
+
+    /// Run one statement as `netcore_app` with the tenant scope set. The
+    /// transaction is the unit of scoping: `set_config(..., true)` ends with
+    /// it, so the next borrower of this connection starts unscoped and sees
+    /// nothing until it sets its own tenant.
+    pub async fn tenant_query(
+        &self,
+        business_id: &str,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, CentralError> {
+        let mut client = self.tenant.lock().await;
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT set_config('netcore.business_id', $1, true)",
+            &[&business_id],
+        )
+        .await?;
+        let rows = tx.query(sql, params).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    pub async fn tenant_query_opt(
+        &self,
+        business_id: &str,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Option<Row>, CentralError> {
+        let mut client = self.tenant.lock().await;
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT set_config('netcore.business_id', $1, true)",
+            &[&business_id],
+        )
+        .await?;
+        let row = tx.query_opt(sql, params).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn tenant_query_one(
+        &self,
+        business_id: &str,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, CentralError> {
+        let mut client = self.tenant.lock().await;
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT set_config('netcore.business_id', $1, true)",
+            &[&business_id],
+        )
+        .await?;
+        let row = tx.query_one(sql, params).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub async fn tenant_execute(
+        &self,
+        business_id: &str,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, CentralError> {
+        let mut client = self.tenant.lock().await;
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT set_config('netcore.business_id', $1, true)",
+            &[&business_id],
+        )
+        .await?;
+        let changed = tx.execute(sql, params).await?;
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Upsert a settings map in one transaction, matching the SQLite path.
@@ -575,79 +719,29 @@ impl PgDb {
     ) -> Result<PaymentOutcome, CentralError> {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
-        let Some(row) = tx
-            .query_opt(
-                "SELECT amount_cents, paid_cents, status, business_id
-                 FROM platform_invoices WHERE id = $1 FOR UPDATE",
-                &[&p.invoice_id],
-            )
-            .await?
-        else {
-            return Ok(PaymentOutcome::NotFound);
-        };
-        let amount: i64 = row.get(0);
-        let paid: i64 = row.get(1);
-        let status: String = row.get(2);
-        let business_id: String = row.get(3);
-
-        let existing = tx
-            .query_opt(
-                "SELECT receipt_number, invoice_id FROM platform_payments
-                 WHERE business_id = $1 AND idempotency_key = $2",
-                &[&business_id, &p.idempotency_key],
-            )
-            .await?;
-        if let Some(payment) = existing {
-            let receipt: String = payment.get(0);
-            let existing_invoice: String = payment.get(1);
-            tx.commit().await?;
-            return Ok(if existing_invoice == p.invoice_id {
-                PaymentOutcome::Replayed {
-                    receipt,
-                    balance: amount - paid,
-                }
-            } else {
-                PaymentOutcome::Rejected
-            });
-        }
-
-        if !["issued", "overdue"].contains(&status.as_str()) {
-            return Ok(PaymentOutcome::Rejected);
-        }
-        let balance = amount - paid;
-        if p.amount_cents > balance {
-            return Ok(PaymentOutcome::Rejected);
-        }
-        let new_paid = paid + p.amount_cents;
-        let new_status = if new_paid == amount { "paid" } else { &status };
-        tx.execute(
-            "INSERT INTO platform_payments
-             (id, business_id, invoice_id, amount_cents, method, status, gateway,
-              reference, idempotency_key, paid_at, receipt_number)
-             VALUES ($1, $2, $3, $4, $5, 'confirmed', 'manual', $6, $7, $8, $9)",
-            &[
-                &uuid::Uuid::new_v4().to_string(),
-                &business_id,
-                &p.invoice_id,
-                &p.amount_cents,
-                &p.method,
-                &p.reference,
-                &p.idempotency_key,
-                &p.now,
-                &p.receipt,
-            ],
-        )
-        .await?;
-        tx.execute(
-            "UPDATE platform_invoices SET paid_cents = $1, status = $2 WHERE id = $3",
-            &[&new_paid, &new_status, &p.invoice_id],
-        )
-        .await?;
+        let outcome = payment_tx(&tx, p, None).await?;
         tx.commit().await?;
-        Ok(PaymentOutcome::Recorded {
-            receipt: p.receipt.to_string(),
-            balance: amount - new_paid,
-        })
+        Ok(outcome)
+    }
+
+    /// Record a payment on the tenant connection. `business_id` is applied to
+    /// the invoice lookup, so another business's invoice is `NotFound` even
+    /// before row-level security would hide it.
+    pub async fn tenant_write_payment(
+        &self,
+        business_id: &str,
+        p: &PaymentWrite<'_>,
+    ) -> Result<PaymentOutcome, CentralError> {
+        let mut client = self.tenant.lock().await;
+        let tx = client.transaction().await?;
+        tx.query_one(
+            "SELECT set_config('netcore.business_id', $1, true)",
+            &[&business_id],
+        )
+        .await?;
+        let outcome = payment_tx(&tx, p, Some(business_id)).await?;
+        tx.commit().await?;
+        Ok(outcome)
     }
 
     /// Void only an unpaid invoice, in one statement plus a read to explain a
@@ -720,6 +814,129 @@ pub enum VoidOutcome {
     Voided,
     Paid,
     NotFound,
+}
+
+/// One manual payment, inside a transaction the caller opened. The invoice row
+/// is locked before the balance is read, so two confirmations cannot both
+/// credit the same balance. `expected_business` adds the tenant filter for the
+/// app role; platform staff pass `None`.
+async fn payment_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    p: &PaymentWrite<'_>,
+    expected_business: Option<&str>,
+) -> Result<PaymentOutcome, CentralError> {
+    let row = match expected_business {
+        Some(business) => {
+            tx.query_opt(
+                "SELECT amount_cents, paid_cents, status, business_id
+                 FROM platform_invoices WHERE id = $1 AND business_id = $2 FOR UPDATE",
+                &[&p.invoice_id, &business],
+            )
+            .await?
+        }
+        None => {
+            tx.query_opt(
+                "SELECT amount_cents, paid_cents, status, business_id
+                 FROM platform_invoices WHERE id = $1 FOR UPDATE",
+                &[&p.invoice_id],
+            )
+            .await?
+        }
+    };
+    let Some(row) = row else {
+        return Ok(PaymentOutcome::NotFound);
+    };
+    let amount: i64 = row.get(0);
+    let paid: i64 = row.get(1);
+    let status: String = row.get(2);
+    let business_id: String = row.get(3);
+
+    let existing = tx
+        .query_opt(
+            "SELECT receipt_number, invoice_id FROM platform_payments
+             WHERE business_id = $1 AND idempotency_key = $2",
+            &[&business_id, &p.idempotency_key],
+        )
+        .await?;
+    if let Some(payment) = existing {
+        let receipt: String = payment.get(0);
+        let existing_invoice: String = payment.get(1);
+        return Ok(if existing_invoice == p.invoice_id {
+            PaymentOutcome::Replayed {
+                receipt,
+                balance: amount - paid,
+            }
+        } else {
+            PaymentOutcome::Rejected
+        });
+    }
+
+    if !["issued", "overdue"].contains(&status.as_str()) {
+        return Ok(PaymentOutcome::Rejected);
+    }
+    let balance = amount - paid;
+    if p.amount_cents > balance {
+        return Ok(PaymentOutcome::Rejected);
+    }
+    let new_paid = paid + p.amount_cents;
+    let new_status = if new_paid == amount { "paid" } else { &status };
+    tx.execute(
+        "INSERT INTO platform_payments
+         (id, business_id, invoice_id, amount_cents, method, status, gateway,
+          reference, idempotency_key, paid_at, receipt_number)
+         VALUES ($1, $2, $3, $4, $5, 'confirmed', 'manual', $6, $7, $8, $9)",
+        &[
+            &uuid::Uuid::new_v4().to_string(),
+            &business_id,
+            &p.invoice_id,
+            &p.amount_cents,
+            &p.method,
+            &p.reference,
+            &p.idempotency_key,
+            &p.now,
+            &p.receipt,
+        ],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE platform_invoices SET paid_cents = $1, status = $2 WHERE id = $3",
+        &[&new_paid, &new_status, &p.invoice_id],
+    )
+    .await?;
+    Ok(PaymentOutcome::Recorded {
+        receipt: p.receipt.to_string(),
+        balance: amount - new_paid,
+    })
+}
+
+/// Open one connection with the retry policy used at startup. A configured
+/// URL never falls back to SQLite.
+async fn connect_client(url: &str) -> Result<Client, CentralError> {
+    let mut last_error = None;
+    for attempt in 0..CONNECT_ATTEMPTS {
+        match tokio_postgres::connect(url, NoTls).await {
+            Ok((client, connection)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        tracing::error!(error = %e, "postgres connection closed");
+                    }
+                });
+                return Ok(client);
+            }
+            Err(e) => {
+                last_error = Some(e);
+                if attempt + 1 < CONNECT_ATTEMPTS {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    Err(CentralError::Config(format!(
+        "postgres connection failed: {}",
+        last_error
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    )))
 }
 
 fn user_row(r: tokio_postgres::Row) -> UserRow {

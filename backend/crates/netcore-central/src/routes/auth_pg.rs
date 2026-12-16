@@ -170,7 +170,7 @@ pub async fn list_users(state: AppState, user: AuthUser) -> Result<Json<Value>, 
         .pg
         .as_ref()
         .expect("postgres backend")
-        .list_users()
+        .list_users(scope.as_deref())
         .await?
         .into_iter()
         .filter(|u| match &scope {
@@ -278,12 +278,13 @@ pub async fn patch_user(
     req: PatchUserRequest,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&actor, netcore_core::rbac::Permission::ManageUsers)?;
+    let scope = state.scope(&actor)?;
 
     let Some((target_business, target_role, target_active)) = state
         .pg
         .as_ref()
         .expect("postgres backend")
-        .user_scope(&id)
+        .user_scope(&id, scope.as_deref())
         .await?
     else {
         return Err(CentralError::Api(ApiError::not_found("user not found")));
@@ -316,9 +317,11 @@ pub async fn patch_user(
             }
         }
         let pg = state.pg.as_ref().expect("postgres backend");
-        pg.set_user_active(&id, active).await?;
+        pg.set_user_active(&id, active, target_business.as_deref())
+            .await?;
         if !active {
-            pg.revoke_user_sessions(&id).await?;
+            pg.revoke_user_sessions(&id, target_business.as_deref())
+                .await?;
         }
     }
 
@@ -336,7 +339,7 @@ pub async fn patch_user(
             .pg
             .as_ref()
             .expect("postgres backend")
-            .set_user_role(&id, role_to_str(role))
+            .set_user_role(&id, role_to_str(role), target_business.as_deref())
             .await?;
     }
 
@@ -347,7 +350,7 @@ pub async fn patch_user(
             .pg
             .as_ref()
             .expect("postgres backend")
-            .reset_user_password(&id, &hash)
+            .reset_user_password(&id, &hash, target_business.as_deref())
             .await?;
     }
 

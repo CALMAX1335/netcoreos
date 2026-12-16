@@ -224,17 +224,16 @@ impl AppState {
         }
     }
 
-    /// Platform routes on the PostgreSQL backend are served to platform staff
-    /// until the tenant-scoped app pool lands. A business session gets an
-    /// explicit 501 instead of rows read through a BYPASSRLS connection.
-    pub fn require_platform_scope(&self, user: &netcore_api::AuthUser) -> Result<(), CentralError> {
+    /// Platform-only route guard for the PostgreSQL backend. A business
+    /// session gets 403, matching the SQLite handlers, instead of ever running
+    /// the statement on the BYPASSRLS connection. Routes that serve business
+    /// data use the tenant connection instead of this guard.
+    pub fn require_platform(&self, user: &netcore_api::AuthUser) -> Result<(), CentralError> {
         if self.scope(user)?.is_none() {
             Ok(())
         } else {
-            Err(CentralError::Api(netcore_api::ApiError::new(
-                axum::http::StatusCode::NOT_IMPLEMENTED,
-                "business_scope_not_ported",
-                "business-scoped platform routes are not served on the PostgreSQL backend yet",
+            Err(CentralError::Api(netcore_api::ApiError::forbidden(
+                "only platform staff may perform this operation",
             )))
         }
     }
@@ -277,6 +276,7 @@ mod tests {
                 dev_mode: true,
                 version: "test".into(),
                 database_url: None,
+                app_database_url: None,
                 migrate: false,
             }),
             limiter: Arc::new(LoginLimiter::default_policy()),

@@ -1,8 +1,8 @@
 //! Plans, licences and releases on the PostgreSQL backend.
 //!
-//! Platform staff only for now. Business-scope requests answer 501 until the
-//! `netcore_app` tenant pool lands; no business row is read through the
-//! BYPASSRLS connection in the meantime. Signing stays in memory and unchanged.
+//! Platform staff operations. Business sessions get 403 from the permission
+//! check or from `require_platform`; none of these statements run on the
+//! BYPASSRLS connection for a tenant. Signing stays in memory and unchanged.
 
 use std::collections::HashSet;
 
@@ -77,7 +77,7 @@ pub async fn create_plan(
     req: NewPlan,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManagePlans)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let edition = parse_edition(&req.edition)?;
     if req.name.trim().is_empty() {
         return Err(CentralError::Api(ApiError::validation("name is required")));
@@ -156,7 +156,7 @@ pub async fn patch_plan(
     req: PlanPatch,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManagePlans)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
 
     let mut sets: Vec<String> = Vec::new();
     let mut values: Vec<String> = Vec::new();
@@ -237,7 +237,7 @@ pub async fn list_licenses(
     q: LicenseQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let business = q.business_id.as_deref();
     let status = q.status.as_deref();
 
@@ -282,7 +282,7 @@ pub async fn get_license(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let Some(r) = pg_of(&state)
         .query_opt(
             "SELECT id, business_id, plan_id, claims_json::text, signature, issued_at,
@@ -314,7 +314,7 @@ pub async fn issue_license(
     req: IssueRequest,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     if !["monthly", "quarterly", "annual", "lifetime"].contains(&req.billing_period.as_str()) {
         return Err(CentralError::Api(ApiError::validation(
             "billing_period must be monthly, quarterly, annual or lifetime",
@@ -469,7 +469,7 @@ pub async fn revoke_license(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageLicenses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let changed = pg_of(&state)
         .execute(
             "UPDATE licenses SET status = 'revoked' WHERE id = $1 AND status <> 'revoked'",
@@ -519,7 +519,7 @@ pub async fn create_release(
     req: NewRelease,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageReleases)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     if req.version.trim().is_empty() {
         return Err(CentralError::Api(ApiError::validation(
             "version is required",

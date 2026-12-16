@@ -1,11 +1,11 @@
 -- NetCore Central — PostgreSQL schema.
 --
 -- The service applies this under NETCORE_CENTRAL_MIGRATE=1, or an
--- administrator applies it before the service starts. Authentication, user
--- management, platform operations, plans, licences and billing are served on
--- this backend for platform staff; business-scope requests answer 501 until
--- the tenant pool lands. See docs/CENTRAL-POSTGRES-PORT.md. Do not describe
--- Central as fully Postgres-backed until the browser suites run against it.
+-- administrator applies it before the service starts. Every Central route is
+-- served on this backend: platform staff through the BYPASSRLS role, business
+-- sessions through netcore_app with the tenant set per transaction. Both
+-- browser suites run against it. See docs/CENTRAL-POSTGRES-PORT.md for the
+-- remaining limits (no TLS, no pool, CI unrun).
 --
 -- Roles:
 --   netcore_app       — the service; subject to RLS

@@ -1,11 +1,11 @@
-# NetCore Central on PostgreSQL — phases 2-4 gate (Windows PowerShell).
+# NetCore Central on PostgreSQL — phases 2-5 gate (Windows PowerShell).
 #
 # Covers authentication and user management, the platform routes (businesses,
-# routers, audit, support tickets, settings, dashboard) and licensing plus
+# routers, audit, support tickets, settings, dashboard), licensing plus
 # billing (plans, licences, public key, invoices, manual payments, idempotency,
-# overpayment, void). Business-scope requests answer 501
-# `business_scope_not_ported` until the tenant pool lands; this script proves
-# that boundary instead of hiding it.
+# overpayment, void), and the tenant path: a business session runs as
+# netcore_app under row-level security, reads and pays only its own invoices,
+# and is refused platform writes.
 #
 # Creates a throwaway PostgreSQL cluster with the official binaries (the same
 # ones test-postgres-rls.ps1 uses), applies the schema and bootstrap, starts
@@ -15,14 +15,22 @@
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central-pg.ps1 `
 #     -CentralExe D:\netcore-target\debug\netcore-central.exe
+#
+# Browser gates (needs node + built binaries):
+#   ... -Playwright -NodeBin C:\path\to\node -Paid `
+#       -AgentExe D:\netcore-target\debug\netcore-agent.exe
 
 param(
     [string]$CentralExe = "$PSScriptRoot\..\target\debug\netcore-central.exe",
+    [string]$AgentExe = "",
     [string]$PgBin = "$env:TEMP\netcore-pg\pgsql\bin",
     [string]$DataDir = "$env:TEMP\netcore-central-pg-smoke",
     [string]$PgRoot = "$env:TEMP\netcore-pg\smoke-cluster",
     [int]$Port = 19095,
     [int]$PgPort = 55433,
+    [string]$NodeBin = "",
+    [switch]$Playwright,
+    [switch]$Paid,
     [switch]$KeepData
 )
 
@@ -266,20 +274,46 @@ try {
     }
     "business login          ok  scope=business name=PG Smoke ISP A"
 
-    # Phase 3 boundary: platform routes are served to platform staff. A
-    # business session is refused explicitly rather than reading rows through
-    # the BYPASSRLS connection. The tenant pool lands in the next slice.
-    $scopeCode = Error-Code { Call-Api GET "/dashboard" $null $tokenA }
-    Expect-Status { Call-Api GET "/dashboard" $null $tokenA } 501 "business scope boundary"
-    if ($scopeCode -ne "business_scope_not_ported") {
-        throw "business scope boundary returned '$scopeCode', expected business_scope_not_ported"
+    # Phase 5: business sessions run on the tenant connection as netcore_app,
+    # with row-level security scoped to their business. The same SQL that
+    # serves platform staff returns one row here, not every row.
+    $scopeDash = Call-Api GET "/dashboard" $null $tokenA
+    if ($scopeDash.scope -ne "business" -or $scopeDash.businesses -ne 1) {
+        throw "business dashboard scope='$($scopeDash.scope)' businesses=$($scopeDash.businesses)"
     }
+    $scopeBiz = Call-Api GET "/businesses" $null $tokenA
+    if ($scopeBiz.businesses.Count -ne 1 -or $scopeBiz.businesses[0].id -ne $bizA.id) {
+        throw "business A sees $($scopeBiz.businesses.Count) businesses, expected only its own"
+    }
+    "business scope          ok  dashboard and business list return one row"
+
+    Expect-Status { Call-Api GET "/businesses/$($bizB.id)" $null $tokenA } 404 "cross-tenant business read"
+    Expect-Status { Call-Api POST "/businesses" @{
+        name = "Nope"; business_type = "isp"; country = "KE"
+        contact_person = "No"; email = "no@example.test"; phone = "254700000009"
+    } $tokenA } 403 "business creating a business"
+    Expect-Status { Call-Api GET "/licenses" $null $tokenA } 403 "business licence list"
+    $null = Call-Api GET "/settings" $null $tokenA
+    Expect-Status { Call-Api PUT "/settings" @{ settings = @{ nope = "nope" } } $tokenA } 403 "business writing settings"
+    "business refusals       ok  cross-tenant 404, platform writes 403"
 
     $listA = Call-Api GET "/users" $null $tokenA
     if ($listA.users.Count -ne 1 -or $listA.users[0].id -ne $userA.id) {
         throw "business A sees $($listA.users.Count) users, expected only its own"
     }
     "user list scoping       ok  one row, own business only"
+
+    # A business owner creates a colleague. The request names business B; the
+    # handler forces the caller's own business, and the insert runs as
+    # netcore_app, so row-level security admits it only under A's scope.
+    $staffA = Call-Api POST "/users" @{
+        username = "pg-owner-a-staff"; password = $bizPassword
+        role = "business_admin"; business_id = $bizB.id
+    } $tokenA
+    if ($staffA.business_id -ne $bizA.id) {
+        throw "business-created user landed in '$($staffA.business_id)', expected its own business"
+    }
+    "business user create    ok  business_id forced to the caller's tenant"
 
     Expect-Status { Call-Api PATCH "/users/$($userB.id)" @{ active = $false } $tokenA } 404 "cross-tenant user patch"
 
@@ -429,6 +463,42 @@ try {
     }
     "invoice and pay lists   ok  2 invoices, 1 payment"
 
+    # A tenant pays its own platform invoice. The write runs as netcore_app:
+    # the invoice lookup is filtered by business, the insert carries the same
+    # business_id, and row-level security admits both. Another tenant sees a
+    # 404 rather than a payment on someone else's invoice.
+    $tenantInvoice = Call-Api POST "/invoices" @{
+        business_id = $bizA.id; amount_cents = 3000; description = "PG tenant payment"
+    } $owner
+    $loginB = Call-Api POST "/auth/login" @{ username = "pg-owner-b"; password = $bizPassword }
+    $tokenB = $loginB.token
+    Expect-Status { Call-Api GET "/invoices/$($tenantInvoice.id)" $null $tokenB } 404 "cross-tenant invoice read"
+    Expect-Status { Call-Api POST "/invoices/$($tenantInvoice.id)/payments" @{
+        amount_cents = 100; method = "cash"; idempotency_key = "pg-smoke-cross-tenant-0001"
+    } $tokenB } 404 "cross-tenant payment"
+
+    $loginA4 = Call-Api POST "/auth/login" @{ username = "pg-owner-a"; password = $bizPassword3 }
+    $tokenA4 = $loginA4.token
+    $tenantPay = Call-Api POST "/invoices/$($tenantInvoice.id)/payments" @{
+        amount_cents = 500; method = "cash"; idempotency_key = "pg-smoke-tenant-0001"
+    } $tokenA4
+    if ($tenantPay.balance_cents -ne 2500) {
+        throw "tenant payment left balance $($tenantPay.balance_cents), expected 2500"
+    }
+    $tenantInvoices = Call-Api GET "/invoices" $null $tokenA4
+    if ($tenantInvoices.invoices.Count -ne 3) {
+        throw "business A sees $($tenantInvoices.invoices.Count) invoices, expected 3"
+    }
+    $tenantPayments = Call-Api GET "/payments" $null $tokenA4
+    if ($tenantPayments.payments.Count -ne 2) {
+        throw "business A sees $($tenantPayments.payments.Count) payments, expected 2"
+    }
+    $emptyB = Call-Api GET "/invoices" $null $tokenB
+    if ($emptyB.invoices.Count -ne 0) {
+        throw "business B sees $($emptyB.invoices.Count) invoices, expected none"
+    }
+    "tenant billing          ok  own invoice paid, lists scoped, cross-tenant 404"
+
     $license = Call-Api POST "/licenses" @{
         business_id = $bizA.id; plan_id = $plan.id; billing_period = "monthly"
     } $owner
@@ -474,11 +544,33 @@ try {
         throw "dashboard active_subscriptions=$($dash.active_subscriptions), expected 1"
     }
     if ($dash.mrr_cents -ne 250000) { throw "dashboard mrr_cents=$($dash.mrr_cents), expected 250000" }
-    if ($dash.outstanding_cents -ne 4000) {
-        throw "dashboard outstanding_cents=$($dash.outstanding_cents), expected 4000"
+    if ($dash.outstanding_cents -ne 6500) {
+        throw "dashboard outstanding_cents=$($dash.outstanding_cents), expected 6500"
     }
     if ($dash.open_tickets -ne 0) { throw "dashboard open_tickets=$($dash.open_tickets), expected 0" }
-    "dashboard               ok  mrr=250000 outstanding=4000"
+    "dashboard               ok  mrr=250000 outstanding=6500"
+
+    $dashA = Call-Api GET "/dashboard" $null $tokenA4
+    if ($dashA.scope -ne "business") { throw "business dashboard scope='$($dashA.scope)'" }
+    if ($dashA.businesses -ne 1) { throw "business dashboard businesses=$($dashA.businesses)" }
+    if ($dashA.mrr_cents -ne 250000) {
+        throw "business dashboard mrr_cents=$($dashA.mrr_cents), expected 250000"
+    }
+    if ($dashA.outstanding_cents -ne 6500) {
+        throw "business dashboard outstanding=$($dashA.outstanding_cents), expected 6500"
+    }
+    "business dashboard      ok  one business, own mrr=250000 outstanding=6500"
+
+    $auditA = Call-Api GET "/audit?limit=200" $null $tokenA4
+    if ($auditA.entries.Count -lt 3) {
+        throw "business audit returned $($auditA.entries.Count) rows, expected its own trail"
+    }
+    foreach ($entry in $auditA.entries) {
+        if ($entry.business_id -ne $bizA.id) {
+            throw "business audit leaked a row for '$($entry.business_id)'"
+        }
+    }
+    "business audit          ok  $($auditA.entries.Count) rows, all scoped"
 
     $audit = Call-Api GET "/audit?limit=200" $null $owner
     $actions = $audit.entries | ForEach-Object { $_.action }
@@ -500,6 +592,97 @@ try {
         throw "audit_log has $auditCount user/password rows, expected at least 5"
     }
     "audit log               ok  $auditCount control-plane rows in postgres"
+
+    # Prove row-level security on its own, without the service. The app role
+    # with no tenant setting sees nothing; scoped to business A it sees A's
+    # rows. This is the database half of the isolation the HTTP checks above
+    # exercise through the service.
+    $rlsSql = "SET ROLE netcore_app; " +
+              "SELECT COUNT(*) FROM platform_invoices; " +
+              "SELECT set_config('netcore.business_id', '$($bizA.id)', false); " +
+              "SELECT COUNT(*) FROM platform_invoices; " +
+              "SELECT COUNT(*) FROM businesses; " +
+              "SELECT COUNT(*) FROM users;"
+    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-t", "-A", "-c", $rlsSql)
+    if ($r.Code -ne 0) { throw "RLS query failed (exit $($r.Code)):`n$($r.Output)" }
+    $lines = @($r.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+    $counts = @($lines | Where-Object { $_ -match '^\d+$' })
+    if ($counts.Count -ne 4) {
+        throw "RLS query returned $($lines.Count) lines and $($counts.Count) counts:`n$($r.Output)"
+    }
+    if ($counts[0] -ne "0") { throw "netcore_app saw $($counts[0]) invoices before a tenant was set" }
+    if ($counts[1] -ne "3") { throw "netcore_app saw $($counts[1]) invoices for business A, expected 3" }
+    if ($counts[2] -ne "1") { throw "netcore_app saw $($counts[2]) businesses for business A, expected 1" }
+    if ($counts[3] -ne "2") { throw "netcore_app saw $($counts[3]) users for business A, expected 2" }
+    "rls proof               ok  bare app role 0 rows; scoped 3 invoices / 1 business / 2 users"
+
+    if ($Playwright) {
+        $node = $NodeBin
+        if (-not $node) {
+            $cmd = Get-Command node -ErrorAction SilentlyContinue
+            if ($cmd) { $node = Split-Path -Parent $cmd.Source }
+        }
+        if (-not $node -or -not (Test-Path (Join-Path $node "npm.cmd"))) {
+            throw "node/npm not found; pass -NodeBin <directory containing node.exe and npm.cmd>"
+        }
+
+        # The browser harness starts its own Central and seeds the owner on an
+        # empty database. Give it one: same cluster, separate database, same
+        # schema and grants.
+        $e2eDb = "netcore_central_e2e"
+        $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $e2eDb)
+        if ($r.Code -ne 0) { throw "e2e createdb failed (exit $($r.Code)):`n$($r.Output)" }
+        $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $e2eDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+        if ($r.Code -ne 0) { throw "e2e schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+        $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $e2eDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
+        if ($r.Code -ne 0) { throw "e2e bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
+
+        $env:NETCORE_CENTRAL_DATABASE_URL = "postgres://${pgUser}:${pgPassword}@127.0.0.1:$PgPort/$e2eDb"
+        $env:NETCORE_CENTRAL_MIGRATE = "0"
+        $env:NETCORE_CENTRAL_EXE = $CentralExe
+        $env:PATH = "$node;$env:PATH"
+        Push-Location (Join-Path $repo "web")
+        try {
+            $e2eOut = & (Join-Path $node "npm.cmd") run e2e:central 2>&1 | Out-String
+            $e2eCode = $LASTEXITCODE
+        }
+        finally {
+            Pop-Location
+        }
+        if ($e2eCode -ne 0) { throw "e2e:central failed (exit $e2eCode):`n$e2eOut" }
+        ($e2eOut -split "`n" | Select-Object -Last 5) | ForEach-Object { $_.TrimEnd() }
+        "browser gate            ok  e2e:central passed against postgres"
+
+        if ($Paid) {
+            if (-not $AgentExe) { throw "-Paid needs -AgentExe <netcore-agent.exe>" }
+            if (-not (Test-Path $AgentExe)) { throw "agent binary not found: $AgentExe" }
+            # The paid suite brings up Central and a licensed agent, then drives
+            # the router console. Central runs on a second empty PG database;
+            # the agent keeps its own SQLite like a real appliance. Empty on
+            # purpose: the harness seeds the platform owner itself.
+            $paidDb = "netcore_central_e2e_paid"
+            $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $paidDb)
+            if ($r.Code -ne 0) { throw "paid createdb failed (exit $($r.Code)):`n$($r.Output)" }
+            $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $paidDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+            if ($r.Code -ne 0) { throw "paid schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+            $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $paidDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
+            if ($r.Code -ne 0) { throw "paid bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
+
+            $env:NETCORE_CENTRAL_DATABASE_URL = "postgres://${pgUser}:${pgPassword}@127.0.0.1:$PgPort/$paidDb"
+            $env:NETCORE_AGENT_EXE = (Resolve-Path $AgentExe).Path
+            Push-Location (Join-Path $repo "web")
+            try {
+                $paidOut = & (Join-Path $node "npm.cmd") run e2e:paid 2>&1 | Out-String
+                $paidCode = $LASTEXITCODE
+            }
+            finally {
+                Pop-Location
+            }
+            if ($paidCode -ne 0) { throw "e2e:paid failed (exit $paidCode):`n$paidOut" }
+            ($paidOut -split "`n" | Select-Object -Last 5) | ForEach-Object { $_.TrimEnd() }
+            "paid browser gate       ok  e2e:paid passed with central on postgres"
+        }
+    }
 }
 catch {
     $failed = $true

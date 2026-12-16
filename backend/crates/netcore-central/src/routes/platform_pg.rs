@@ -1,10 +1,10 @@
 //! Platform routes on the PostgreSQL backend.
 //!
-//! Served to platform staff only. Business-scope requests answer an explicit
-//! 501 `business_scope_not_ported`: the tenant-scoped `netcore_app` pool and
-//! its `set_config('netcore.business_id', ...)` seam land in the next slice,
-//! and until then no business-scoped row is read through the BYPASSRLS
-//! connection. That is deliberate and fail-closed.
+//! Platform staff run against the BYPASSRLS connection. Business sessions run
+//! the same SQL on the tenant connection, where `netcore_app` row-level
+//! security narrows every table to `netcore.business_id`. The explicit
+//! `$n::text IS NULL OR business_id = $n` filters are the service-side half of
+//! the same boundary: neither layer is trusted to be the only one.
 
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -29,75 +29,46 @@ fn opt_ts(row: &Row, i: usize) -> Option<String> {
         .map(|t| t.to_rfc3339())
 }
 
+/// One row, seven counters. Under the tenant role the row-level policies
+/// shrink every subselect to the caller's business, so platform staff and an
+/// ISP owner run the same SQL.
+const DASHBOARD_SQL: &str = "
+    SELECT
+      (SELECT COUNT(*) FROM businesses)::bigint,
+      (SELECT COUNT(*) FROM subscriptions WHERE status = 'active')::bigint,
+      (SELECT COALESCE(SUM(CASE s.billing_period
+            WHEN 'monthly' THEN p.price_monthly_cents
+            WHEN 'quarterly' THEN p.price_quarterly_cents / 3
+            WHEN 'annual' THEN p.price_annual_cents / 12
+            ELSE 0 END), 0)::bigint
+         FROM subscriptions s JOIN subscription_plans p ON p.id = s.plan_id
+        WHERE s.status = 'active'),
+      (SELECT COALESCE(SUM(amount_cents - paid_cents), 0)::bigint
+         FROM platform_invoices WHERE status IN ('issued','overdue')),
+      (SELECT COUNT(*) FROM registered_routers WHERE status <> 'removed')::bigint,
+      (SELECT COUNT(*) FROM registered_routers WHERE status = 'active')::bigint,
+      (SELECT COUNT(*) FROM support_tickets WHERE status IN ('open','pending'))::bigint
+";
+
 pub async fn dashboard(state: AppState, user: AuthUser) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewRevenue)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
 
-    let businesses: i64 = pg
-        .query_one("SELECT COUNT(*) FROM businesses", &[])
-        .await?
-        .get(0);
-    let active_subscriptions: i64 = pg
-        .query_one(
-            "SELECT COUNT(*) FROM subscriptions WHERE status = 'active'",
-            &[],
-        )
-        .await?
-        .get(0);
-    let mrr: i64 = pg
-        .query_one(
-            "SELECT COALESCE(SUM(CASE s.billing_period
-                 WHEN 'monthly' THEN p.price_monthly_cents
-                 WHEN 'quarterly' THEN p.price_quarterly_cents / 3
-                 WHEN 'annual' THEN p.price_annual_cents / 12
-                 ELSE 0 END), 0)::bigint
-             FROM subscriptions s
-             JOIN subscription_plans p ON p.id = s.plan_id
-             WHERE s.status = 'active'",
-            &[],
-        )
-        .await?
-        .get(0);
-    let outstanding: i64 = pg
-        .query_one(
-            "SELECT COALESCE(SUM(amount_cents - paid_cents), 0)::bigint
-             FROM platform_invoices WHERE status IN ('issued','overdue')",
-            &[],
-        )
-        .await?
-        .get(0);
-    let routers_total: i64 = pg
-        .query_one(
-            "SELECT COUNT(*) FROM registered_routers WHERE status <> 'removed'",
-            &[],
-        )
-        .await?
-        .get(0);
-    let routers_online: i64 = pg
-        .query_one(
-            "SELECT COUNT(*) FROM registered_routers WHERE status = 'active'",
-            &[],
-        )
-        .await?
-        .get(0);
-    let open_tickets: i64 = pg
-        .query_one(
-            "SELECT COUNT(*) FROM support_tickets WHERE status IN ('open','pending')",
-            &[],
-        )
-        .await?
-        .get(0);
+    let row = match &scope {
+        None => pg.query_one(DASHBOARD_SQL, &[]).await?,
+        Some(id) => pg.tenant_query_one(id, DASHBOARD_SQL, &[]).await?,
+    };
 
     Ok(Json(json!({
-        "scope": "platform",
-        "businesses": businesses,
-        "active_subscriptions": active_subscriptions,
-        "mrr_cents": mrr,
-        "outstanding_cents": outstanding,
-        "routers_total": routers_total,
-        "routers_online": routers_online,
-        "open_tickets": open_tickets,
+        "scope": if scope.is_none() { "platform" } else { "business" },
+        "businesses": row.get::<_, i64>(0),
+        "active_subscriptions": row.get::<_, i64>(1),
+        "mrr_cents": row.get::<_, i64>(2),
+        "outstanding_cents": row.get::<_, i64>(3),
+        "routers_total": row.get::<_, i64>(4),
+        "routers_online": row.get::<_, i64>(5),
+        "open_tickets": row.get::<_, i64>(6),
         "generated_at": Utc::now().to_rfc3339(),
     })))
 }
@@ -108,15 +79,14 @@ pub async fn list_businesses(
     q: BusinessQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
     let (offset, limit) = q.page.bounded();
     let search = format!("%{}%", q.search.trim());
     let status = q.status.as_deref();
+    let business = scope.as_deref();
 
-    let rows = pg
-        .query(
-            "SELECT b.id, b.name, b.business_type, b.country, b.contact_person,
+    let sql = "SELECT b.id, b.name, b.business_type, b.country, b.contact_person,
                     b.email, b.phone, b.status, b.created_at,
                     (SELECT COUNT(*) FROM subscriptions s
                        WHERE s.business_id = b.id AND s.status = 'active') AS active_subs,
@@ -125,11 +95,15 @@ pub async fn list_businesses(
              FROM businesses b
              WHERE ($1::text IS NULL OR b.status = $1)
                AND (b.name ILIKE $2 OR b.email ILIKE $2 OR b.contact_person ILIKE $2)
+               AND ($3::text IS NULL OR b.id = $3)
              ORDER BY b.created_at DESC
-             LIMIT $3 OFFSET $4",
-            &[&status, &search, &limit, &offset],
-        )
-        .await?;
+             LIMIT $4 OFFSET $5";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 5] =
+        [&status, &search, &business, &limit, &offset];
+    let rows = match &scope {
+        None => pg.query(sql, &params).await?,
+        Some(id) => pg.tenant_query(id, sql, &params).await?,
+    };
 
     let rows = rows
         .into_iter()
@@ -161,7 +135,7 @@ pub async fn create_business(
     req: NewBusiness,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageBusinesses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     for (field, value) in [
         ("name", req.name.trim()),
         ("business_type", req.business_type.trim()),
@@ -220,18 +194,18 @@ pub async fn get_business(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
+    state.assert_in_scope(&user, &id)?;
     let pg = state.pg.as_ref().expect("postgres backend");
 
-    let Some(row) = pg
-        .query_opt(
-            "SELECT id, name, business_type, reg_number, country, contact_person,
-                    email, phone, address, status, created_at
-             FROM businesses WHERE id = $1",
-            &[&id],
-        )
-        .await?
-    else {
+    let business_sql = "SELECT id, name, business_type, reg_number, country, contact_person,
+                email, phone, address, status, created_at
+         FROM businesses WHERE id = $1";
+    let fetched = match &scope {
+        None => pg.query_opt(business_sql, &[&id]).await?,
+        Some(biz) => pg.tenant_query_opt(biz, business_sql, &[&id]).await?,
+    };
+    let Some(row) = fetched else {
         return Err(CentralError::Api(netcore_api::ApiError::not_found(
             "business not found",
         )));
@@ -250,15 +224,14 @@ pub async fn get_business(
         "created_at": ts(&row, 10),
     });
 
-    let rows = pg
-        .query(
-            "SELECT s.id, s.plan_id, p.name, p.edition, s.status, s.billing_period,
-                    s.started_at, s.current_period_end
-             FROM subscriptions s JOIN subscription_plans p ON p.id = s.plan_id
-             WHERE s.business_id = $1 ORDER BY s.created_at DESC",
-            &[&id],
-        )
-        .await?;
+    let subs_sql = "SELECT s.id, s.plan_id, p.name, p.edition, s.status, s.billing_period,
+                s.started_at, s.current_period_end
+         FROM subscriptions s JOIN subscription_plans p ON p.id = s.plan_id
+         WHERE s.business_id = $1 ORDER BY s.created_at DESC";
+    let rows = match &scope {
+        None => pg.query(subs_sql, &[&id]).await?,
+        Some(biz) => pg.tenant_query(biz, subs_sql, &[&id]).await?,
+    };
     let subscriptions = rows
         .into_iter()
         .map(|r| {
@@ -275,33 +248,31 @@ pub async fn get_business(
         })
         .collect::<Vec<_>>();
 
-    let license = pg
-        .query_opt(
-            "SELECT l.id, l.plan_id, p.edition, l.status, l.issued_at, l.expires_at
-             FROM licenses l JOIN subscription_plans p ON p.id = l.plan_id
-             WHERE l.business_id = $1 AND l.status = 'active'
-             ORDER BY l.issued_at DESC LIMIT 1",
-            &[&id],
-        )
-        .await?
-        .map(|r| {
-            json!({
-                "id": r.get::<_, String>(0),
-                "plan_id": r.get::<_, String>(1),
-                "edition": r.get::<_, String>(2),
-                "status": r.get::<_, String>(3),
-                "issued_at": ts(&r, 4),
-                "expires_at": opt_ts(&r, 5),
-            })
-        });
+    let license_sql = "SELECT l.id, l.plan_id, p.edition, l.status, l.issued_at, l.expires_at
+         FROM licenses l JOIN subscription_plans p ON p.id = l.plan_id
+         WHERE l.business_id = $1 AND l.status = 'active'
+         ORDER BY l.issued_at DESC LIMIT 1";
+    let active_license = match &scope {
+        None => pg.query_opt(license_sql, &[&id]).await?,
+        Some(biz) => pg.tenant_query_opt(biz, license_sql, &[&id]).await?,
+    };
+    let license = active_license.map(|r| {
+        json!({
+            "id": r.get::<_, String>(0),
+            "plan_id": r.get::<_, String>(1),
+            "edition": r.get::<_, String>(2),
+            "status": r.get::<_, String>(3),
+            "issued_at": ts(&r, 4),
+            "expires_at": opt_ts(&r, 5),
+        })
+    });
 
-    let rows = pg
-        .query(
-            "SELECT id, installation_id, name, version, status, last_seen_at
-             FROM registered_routers WHERE business_id = $1 ORDER BY created_at DESC",
-            &[&id],
-        )
-        .await?;
+    let routers_sql = "SELECT id, installation_id, name, version, status, last_seen_at
+         FROM registered_routers WHERE business_id = $1 ORDER BY created_at DESC";
+    let rows = match &scope {
+        None => pg.query(routers_sql, &[&id]).await?,
+        Some(biz) => pg.tenant_query(biz, routers_sql, &[&id]).await?,
+    };
     let routers = rows
         .into_iter()
         .map(|r| {
@@ -331,7 +302,7 @@ pub async fn patch_business(
     req: PatchBusiness,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageBusinesses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
 
     let mut sets: Vec<String> = Vec::new();
     let mut values: Vec<String> = Vec::new();
@@ -404,7 +375,7 @@ pub async fn set_business_status(
     req: StatusRequest,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageBusinesses)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let allowed = ["active", "suspended", "closed", "pending_verification"];
     if !allowed.contains(&req.status.as_str()) {
         return Err(CentralError::Api(netcore_api::ApiError::validation(
@@ -442,21 +413,24 @@ pub async fn list_routers(
     q: RouterQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
     let (offset, limit) = q.page.bounded();
     let status = q.status.as_deref();
+    let business = scope.as_deref();
 
-    let rows = pg
-        .query(
-            "SELECT r.id, r.business_id, b.name, r.installation_id, r.name, r.version,
-                    r.status, r.last_seen_at, r.created_at
-             FROM registered_routers r JOIN businesses b ON b.id = r.business_id
-             WHERE ($1::text IS NULL OR r.status = $1)
-             ORDER BY r.created_at DESC LIMIT $2 OFFSET $3",
-            &[&status, &limit, &offset],
-        )
-        .await?;
+    let sql = "SELECT r.id, r.business_id, b.name, r.installation_id, r.name, r.version,
+                      r.status, r.last_seen_at, r.created_at
+               FROM registered_routers r JOIN businesses b ON b.id = r.business_id
+               WHERE ($1::text IS NULL OR r.status = $1)
+                 AND ($4::text IS NULL OR r.business_id = $4)
+               ORDER BY r.created_at DESC LIMIT $2 OFFSET $3";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&status, &limit, &offset, &business];
+    let rows = match &scope {
+        None => pg.query(sql, &params).await?,
+        Some(id) => pg.tenant_query(id, sql, &params).await?,
+    };
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -484,20 +458,22 @@ pub async fn list_audit(
     q: AuditQuery,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewAudit)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
     let limit = q.limit.clamp(1, 500);
     let action = q.action.as_deref();
+    let business = scope.as_deref();
 
-    let rows = pg
-        .query(
-            "SELECT id, business_id, actor_name, role, action, target, detail, ip, created_at
-             FROM audit_log
-             WHERE ($1::text IS NULL OR action = $1)
-             ORDER BY created_at DESC LIMIT $2",
-            &[&action, &limit],
-        )
-        .await?;
+    let sql = "SELECT id, business_id, actor_name, role, action, target, detail, ip, created_at
+               FROM audit_log
+               WHERE ($1::text IS NULL OR action = $1)
+                 AND ($3::text IS NULL OR business_id = $3)
+               ORDER BY created_at DESC LIMIT $2";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&action, &limit, &business];
+    let rows = match &scope {
+        None => pg.query(sql, &params).await?,
+        Some(id) => pg.tenant_query(id, sql, &params).await?,
+    };
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -519,17 +495,19 @@ pub async fn list_audit(
 
 pub async fn list_tickets(state: AppState, user: AuthUser) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
-    let rows = pg
-        .query(
-            "SELECT t.id, t.business_id, b.name, t.subject, t.status, t.created_by,
-                    t.created_at, t.updated_at
-             FROM support_tickets t JOIN businesses b ON b.id = t.business_id
-             ORDER BY t.updated_at DESC LIMIT 200",
-            &[],
-        )
-        .await?;
+    let business = scope.as_deref();
+    let sql = "SELECT t.id, t.business_id, b.name, t.subject, t.status, t.created_by,
+                      t.created_at, t.updated_at
+               FROM support_tickets t JOIN businesses b ON b.id = t.business_id
+               WHERE ($1::text IS NULL OR t.business_id = $1)
+               ORDER BY t.updated_at DESC LIMIT 200";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&business];
+    let rows = match &scope {
+        None => pg.query(sql, &params).await?,
+        Some(id) => pg.tenant_query(id, sql, &params).await?,
+    };
     let rows = rows
         .into_iter()
         .map(|r| {
@@ -554,7 +532,7 @@ pub async fn create_ticket(
     req: NewTicket,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageSupport)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let Some(business_id) = req.business_id.clone() else {
         return Err(CentralError::Api(netcore_api::ApiError::validation(
             "business_id is required for platform staff",
@@ -599,18 +577,19 @@ pub async fn get_ticket(
     id: String,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
+    let scope = state.scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
-    let Some(r) = pg
-        .query_opt(
-            "SELECT t.id, t.business_id, b.name, t.subject, t.body, t.status,
-                    t.created_by, t.created_at, t.updated_at
-             FROM support_tickets t JOIN businesses b ON b.id = t.business_id
-             WHERE t.id = $1",
-            &[&id],
-        )
-        .await?
-    else {
+    let business = scope.as_deref();
+    let sql = "SELECT t.id, t.business_id, b.name, t.subject, t.body, t.status,
+                      t.created_by, t.created_at, t.updated_at
+               FROM support_tickets t JOIN businesses b ON b.id = t.business_id
+               WHERE t.id = $1 AND ($2::text IS NULL OR t.business_id = $2)";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&id, &business];
+    let fetched = match &scope {
+        None => pg.query_opt(sql, &params).await?,
+        Some(biz) => pg.tenant_query_opt(biz, sql, &params).await?,
+    };
+    let Some(r) = fetched else {
         return Err(CentralError::Api(netcore_api::ApiError::not_found(
             "ticket not found",
         )));
@@ -636,7 +615,7 @@ pub async fn patch_ticket(
     req: TicketPatch,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManageSupport)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let allowed = ["open", "pending", "resolved", "closed"];
     if !allowed.contains(&req.status.as_str()) {
         return Err(CentralError::Api(netcore_api::ApiError::validation(
@@ -660,7 +639,6 @@ pub async fn patch_ticket(
 
 pub async fn get_settings(state: AppState, user: AuthUser) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ViewMonitoring)?;
-    state.require_platform_scope(&user)?;
     let pg = state.pg.as_ref().expect("postgres backend");
     let rows = pg
         .query(
@@ -687,13 +665,14 @@ pub async fn put_settings(
     req: SettingsUpdate,
 ) -> Result<Json<Value>, CentralError> {
     state.require(&user, Permission::ManagePlatformSettings)?;
-    state.require_platform_scope(&user)?;
+    state.require_platform(&user)?;
     let mut entries: Vec<(String, String)> = req.settings.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let changed = entries.len();
     let pg = state.pg.as_ref().expect("postgres backend");
     pg.set_settings(&entries).await?;
     state
         .audit_pg(Some(&user), None, "settings.updated", None, None, None)
         .await;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "changed": changed })))
 }

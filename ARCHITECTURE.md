@@ -72,10 +72,13 @@ DHCP, DNS or firewall operation.
 Central defaults to SQLite for development and local runs. Setting
 `NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
 Authentication, user management, platform operations, plans, licences and
-billing are ported and gated on PostgreSQL 18.1; business-scope requests answer
-HTTP 501 on that backend until the tenant pool lands
-(`docs/CENTRAL-POSTGRES-PORT.md`). Do not call Central Postgres-backed as a
-product claim until the full HTTP and browser suites run against it.
+billing are ported and gated on PostgreSQL 18.1. Platform staff are served on
+a `BYPASSRLS` connection; business sessions run on a second connection as
+`netcore_app`, with the tenant set transaction-locally from the authenticated
+session, and read their own businesses, routers, tickets, audit, invoices and
+payments. Both HTTP and browser suites run against it. Remaining caveats —
+database TLS, pooling, a CI run and the `SECURITY DEFINER` login hardening —
+are named in `docs/CENTRAL-POSTGRES-PORT.md`.
 
 ## 4. Licensing
 
@@ -117,8 +120,16 @@ The PostgreSQL schema carries the same isolation as row-level security:
 `netcore_platform` holds `BYPASSRLS`, and an unscoped session sees zero rows.
 `scripts/test-postgres-rls.ps1` proves the policies on PostgreSQL 18.1,
 including blocked cross-tenant writes and composite foreign keys. The service
-serves authentication and user management on PostgreSQL today; the remaining
-routes still run on SQLite while the port is phased.
+serves every Central route on PostgreSQL: platform sessions use the platform
+connection, business sessions use the `netcore_app` connection and set the
+tenant inside each transaction. Business-reachable handlers keep an explicit
+`business_id` filter as the second check; platform-only handlers answer 403.
+Self-service authentication (login lookup, logout, password change, `me`) is
+keyed by the verified token identity and stays on the platform connection
+because the session must be found before its tenant is known.
+`scripts/smoke-central-pg.ps1` drives both audiences, proves with a bare
+`netcore_app` session that an unscoped connection reads zero rows, and runs
+both Playwright suites with Central on PostgreSQL.
 
 ## 6. Payments
 
@@ -184,6 +195,11 @@ Gaps, stated rather than papered over:
 
 - The console is served over HTTP on the LAN. TLS termination is not
   configured; do not expose it beyond a trusted network.
+- Central connects to PostgreSQL with `NoTls`. Database transport encryption
+  requires a connector and a verification run that has not happened.
+- Central holds two mutex-guarded database connections, not a pool. It is
+  correct and serialised, not tuned.
+- The `postgres:18` CI job is written but has never run here.
 - The update client (signed manifests) is a stub: `/updates/check` returns
   501.
 - MFA columns exist in the schema; no MFA flow is implemented.

@@ -23,3 +23,9 @@ $$;
 GRANT USAGE ON SCHEMA public TO netcore_app, netcore_platform;
 GRANT SELECT, INSERT, UPDATE, DELETE
     ON ALL TABLES IN SCHEMA public TO netcore_app, netcore_platform;
+
+-- The service holds two connections and assumes the tenant role on the
+-- second one. Membership runs platform -> app only: platform staff can drop
+-- to the row-level-security role, and netcore_app can never become
+-- netcore_platform. Granting this widens no privilege.
+GRANT netcore_app TO netcore_platform;
