@@ -184,6 +184,9 @@ test("platform console: onboard an ISP, licence it, invoice it and support it", 
 
   // Settings survive a full page reload.
   await page.getByRole("navigation").getByRole("link", { name: "Settings", exact: true }).click();
+  // Wait for the mount-time fetch before typing: its response must no longer
+  // be able to race the draft inputs.
+  await expect(page.getByRole("row", { name: /platform_currency/ })).toBeVisible();
   await page.getByRole("textbox", { name: /^Key/ }).fill("support_email");
   await page.getByRole("textbox", { name: /^Value/ }).fill("support@netcore.test");
   await page.getByRole("button", { name: "Add to draft" }).click();

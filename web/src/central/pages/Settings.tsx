@@ -27,7 +27,6 @@ export default function Settings() {
     try {
       const res = await centralApi.get<{ settings: SettingRow[] }>("/settings");
       setRows(res.settings);
-      setEdits({});
       setError(null);
     } catch (err) {
       setError(err);
@@ -66,6 +65,10 @@ export default function Settings() {
         settings: edits,
       });
       setNotice(`${res.changed} setting(s) saved.`);
+      // Clear the draft here, after the write. The mount-time load must not
+      // touch edits: it can resolve after the operator has already started
+      // typing and would silently drop the draft.
+      setEdits({});
       await load();
     } catch (err) {
       setError(err);
