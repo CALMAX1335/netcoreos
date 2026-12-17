@@ -1,19 +1,28 @@
-# Central to PostgreSQL — port plan
+# Central on PostgreSQL — completed port
 
-Status: **phases 1-5 landed and gated. Central is Postgres-backed.** A
-configured `NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
+Status: **phases 1-7 landed and gated. PostgreSQL is Central's only datastore.**
+`NETCORE_CENTRAL_DATABASE_URL` is required; an absent or unreachable URL fails
+startup. There is no SQLite backend in `netcore-central`, and `rusqlite` is not
+in its dependency graph: the SQLite wrapper in `netcore-api` sits behind the
+`sqlite` feature, enabled only by the agent. The router agent keeps SQLite on
+its own device.
+
 Platform staff are served on a `BYPASSRLS` connection; business sessions are
 served on a second connection that switches to `netcore_app`, sets the tenant
 for the duration of one transaction, and runs the same SQL under row-level
-security. Both Playwright suites pass with Central on PostgreSQL. Unset, the
-service still runs the SQLite development backend, where the full HTTP and
-browser suites also run. The remaining caveats are listed at the end; read
-them before repeating the claim.
+security. Both HTTP and browser suites pass with Central on PostgreSQL. The
+remaining caveats are listed at the end; read them before repeating the claim.
 
-## What already landed
+## Why the port was done
 
-`netcore_api::auth::AuthStore` no longer hands out `&Db`. It asks for two rows,
-asynchronously, because a network database cannot block the request thread:
+Central holds the platform operator's tenants. Tenant isolation is enforced
+twice: every query filters on the authenticated session's business, and the
+PostgreSQL schema applies row-level security to `netcore_app`. Keeping a
+second SQLite dialect for Central would have meant maintaining that boundary
+twice and fixing every bug twice, for no product gain. The agent's embedded
+SQLite file stays — it is the right store for a single router.
+
+The AuthStore seam was introduced before the port:
 
 ```rust
 async fn session_by_token_hash(&self, hash: &str) -> Result<Option<SessionRecord>, ApiError>;
@@ -21,19 +30,13 @@ async fn user_by_id(&self, id: &str) -> Result<Option<UserRecord>, ApiError>;
 ```
 
 `authenticate()` and the `AuthUser` extractor contain no SQL. The agent
-implements the trait against SQLite; Central dispatches to SQLite or Postgres
-from the same extractor. `SessionRecord.revoked` and `UserRecord.active` are
-booleans, so each backend owns its integer/boolean conversion. The unused
-`tenant()` method is gone.
+implements the trait against SQLite; Central implements it in `state.rs` over
+`PgDb`. `SessionRecord.revoked` and `UserRecord.active` are booleans, so each
+backend owns its integer/boolean conversion.
 
-Phase 2 lives in `netcore-central/src/routes/auth_pg.rs` and
-`netcore-central/src/pg.rs`. The SQLite handlers remain untouched and branch
-away when a Postgres handle is present. That duplication is deliberately
-temporary: phase 7 deletes the SQLite Central path once the browser suite runs
-against Postgres — which it now does; the deletion decision is the remaining
-step.
+## Port accounting (pre-port SQLite baseline)
 
-## Measured surface
+Recorded when the port was scoped, kept as a record of the size of the job.
 
 | Item | Count |
 | --- | --- |
@@ -43,9 +46,9 @@ step.
 | Tables in the SQLite schema | 16 |
 | Explicit transactions | 4 (`billing` x2, `licensing` x1, `platform` settings x1) |
 
-Dialect deltas, from the actual queries:
+Dialect deltas that the port resolved:
 
-| SQLite today | Postgres |
+| SQLite baseline | Postgres |
 | --- | --- |
 | `?1` … `?n` placeholders | `$1` … `$n` |
 | `QueryReturnedNoRows` handled by hand | `query_opt` / `Option<Row>` |
@@ -53,12 +56,21 @@ Dialect deltas, from the actual queries:
 | Timestamps stored as RFC3339 `TEXT` | `TIMESTAMPTZ` |
 | `features_json` / plan features as `TEXT` | `JSONB` |
 | invoice `issue_date`, `due_date` as `TEXT` | `DATE` |
-| `COUNT(*)` read as `i64` | `i64` (same) |
 | `ON CONFLICT(key) DO UPDATE` (settings) | same syntax |
 | `LIMIT ?n OFFSET ?n` | `LIMIT $n OFFSET $n` |
-| no `INSERT … RETURNING`, no `COLLATE`, no `datetime()` | no change needed |
 
-## The RLS constraint that shapes the design
+## Layout
+
+- `pg.rs` — `PgDb`: platform and tenant connections, schema, auth rows, users,
+  audit, invoices, payments, licences, settings.
+- `main.rs` — config, startup, `/healthz` (`database: postgres`), signing key
+  loading.
+- `state.rs` — `AppState`, `AuthStore` impl over `PgDb`, audit helper, scope
+  decision and its unit tests.
+- `routes/auth.rs`, `routes/platform.rs`, `routes/billing.rs`,
+  `routes/licensing.rs` — the full HTTP surface.
+
+## The RLS constraint that shaped the design
 
 The Postgres schema forces row-level security on `users`, `sessions`,
 `businesses`, and every business-scoped table. A connection with no
@@ -129,70 +141,75 @@ encrypted database transport before that.
 
 ## Phases and gates
 
-Each phase ends green on the gate before the next starts.
+Each phase ended green on the gate before the next started.
 
-1. **Config and connection. Done.** `NETCORE_CENTRAL_DATABASE_URL` set →
-   Postgres; unset → SQLite (dev and smoke). Unreachable URL fails startup,
-   never falls back silently. `/healthz` reports `database: postgres|sqlite`.
-   `NETCORE_CENTRAL_MIGRATE=1` applies the schema on boot; off by default
-   because a deployment applies migrations with an administrator role. The
-   gate passed: live connect against the local PostgreSQL 18.1 throwaway
-   cluster; SQLite path unchanged.
+1. **Config and connection. Done.** `NETCORE_CENTRAL_DATABASE_URL` required;
+   absent, malformed or unreachable fails startup, never falls back.
+   `/healthz` reports `database: postgres`. `NETCORE_CENTRAL_MIGRATE=1`
+   applies the schema on boot; off by default because a deployment applies
+   migrations with an administrator role. Live connect proven against the
+   local PostgreSQL 18.1 throwaway cluster.
 2. **Authentication. Done.** Login, logout, `me`, password change, user
    list/create/patch. Auth lookup through the platform role; sessions, users
-   and audit rows written there too, scoped in the handler. Gate passed:
-   `scripts/smoke-central-pg.ps1` covers platform and business login, scoped
-   user listing, cross-tenant patch refused 404, session revoked on
-   deactivation, login refused while disabled, owner password reset,
-   self-service password change, logout revocation, audit rows written in
-   Postgres.
+   and audit rows written there too, scoped in the handler. Covered by
+   `scripts/smoke-central-pg.ps1`: platform and business login, scoped user
+   listing, cross-tenant patch refused 404, session revoked on deactivation,
+   login refused while disabled, owner password reset, self-service password
+   change, logout revocation, audit rows written in Postgres.
 3. **Platform routes. Done.** Businesses, routers, support, settings, audit and
-   dashboard. Gate passed for this surface: business
-   create/list/detail/patch/status, routers, settings round-trip, ticket body
-   and resolution, dashboard totals and audit entries, all through
-   `smoke-central-pg.ps1`. Business reads now run on the tenant connection;
-   business writes outside this surface answer 403, not 501.
+   dashboard. Gate covers business create/list/detail/patch/status, routers,
+   settings round-trip, ticket body and resolution, dashboard totals and audit
+   entries. Business reads run on the tenant connection; business writes
+   outside this surface answer 403, not 501.
 4. **Billing and licensing. Done.** Plans (create, list, patch), licences
    (issue, list, detail, revoke, public key), releases, invoices (issue, list,
    detail, void), payments (record, list), idempotent replay and the
    manual-only refusal. Licences and payments each commit in one transaction;
-   invoice numbers are allocated under `pg_advisory_xact_lock`. Gate passed in
-   `smoke-central-pg.ps1`: invoice `PCI-2026-00001`, balance 4000 after a
-   1000 payment, replay returns the original receipt, overpayment 409,
-   `mpesa_stk` 422, void refused when paid and honoured when unpaid, licence
-   signature 64 bytes of hex, public key 64 hex, business detail shows one
-   professional licence and one subscription, dashboard
-   `mrr=250000 outstanding=4000`, and every action present in the audit trail.
+   invoice numbers are allocated under `pg_advisory_xact_lock`. Gate covers
+   invoice `PCI-2026-00001`, balance 4000 after a 1000 payment, replay returns
+   the original receipt, overpayment 409, `mpesa_stk` 422, void refused when
+   paid and honoured when unpaid, licence signature 64 bytes of hex, public key
+   64 hex, business detail shows one professional licence and one subscription,
+   dashboard `mrr=250000 outstanding=4000`, and every action present in the
+   audit trail.
 5. **Tenant connection and browser suites. Done.** `PgDb` holds a second
    connection as `netcore_app`, verifies `current_user`, and exposes
    `tenant_query`, `tenant_query_opt`, `tenant_query_one`, `tenant_execute` and
    `tenant_write_payment`. Each opens a transaction, sets the tenant, runs the
-   statement, and commits. A business session now reads its own dashboard,
+   statement, and commits. A business session reads its own dashboard,
    business row, routers, tickets, settings, audit trail, invoices and
    payments; it pays its own invoice through the tenant transaction. User
    create, list, patch, deactivation, role change and password reset for a
    business account also run on the tenant connection, so a business owner
    cannot create a user outside its own business even if the body names one.
    Another tenant's business, ticket, invoice, payment or user is a 404.
-   Platform-only handlers return 403. The customer detail handler runs its
-   three tenant reads on the tenant connection. Gate passed in
-   `smoke-central-pg.ps1`: the old 501 boundary is gone, replaced by scoped
-   reads, a tenant payment, a business-created user forced into its own
-   tenant, cross-tenant 404s, platform-write 403s, and a direct psql RLS proof
-   (`netcore_app` sees 0 invoices unscoped; 3 invoices, 1 business and 2 users
-   scoped to business A). Both `e2e:central` and `e2e:paid` pass with Central
-   on PostgreSQL: `-Playwright` runs the platform console suite, `-Paid` adds
-   the router console suite with a licensed agent. Zero console errors.
-6. **CI and packaging. Next.** The `console` job gets a `postgres:18` service
-   and a `NETCORE_CENTRAL_DATABASE_URL`; the RLS job keeps its own database.
-   Local Windows runs use a throwaway cluster like
-   `scripts/test-postgres-rls.ps1`. Gate: first green CI run recorded in
-   `DEVELOPMENT-STATUS.md`.
-7. **Decide the SQLite path.** Recommendation: drop SQLite from
-   `netcore-central` and make Postgres the only Central backend. The agent
-   keeps SQLite. Keeping two SQL dialects forever doubles every fix for no
-   product gain; local development runs the same throwaway cluster the tests
-   use. This is a repository decision, not a runtime mode.
+   Platform-only handlers return 403. Gate covers the scoped reads, a tenant
+   payment, a business-created user forced into its own tenant, cross-tenant
+   404s, platform-write 403s, and a direct psql RLS proof (`netcore_app` sees 0
+   invoices unscoped; 3 invoices, 1 business and 2 users scoped to business A).
+   Both `e2e:central` and `e2e:paid` pass with Central on PostgreSQL:
+   `-Playwright` runs the platform console suite, `-Paid` adds the router
+   console suite with a licensed agent. Zero console errors.
+6. **CI and packaging. Prepared.** The `console` job in
+   `.github/workflows/ci.yml` runs a `postgres:18` service, creates a separate
+   database for each Playwright suite with the schema and role bootstrap, and
+   passes `NETCORE_CENTRAL_DATABASE_URL` per suite. The `postgres` job keeps
+   its own database for the RLS suite. Both jobs are written and have not run
+   on a runner: no remote is configured here. Local Windows runs use a
+   throwaway cluster like `scripts/test-postgres-rls.ps1`.
+7. **SQLite removal. Done.** `rusqlite` removed from `netcore-central` and its
+   SQLite wrapper in `netcore-api` moved behind the `sqlite` feature (enabled
+   only by the agent), so `cargo tree -p netcore-central` does not name
+   `rusqlite`; the old `*_pg.rs` modules merged into the canonical
+   `routes/{auth,platform,billing,licensing}.rs`; old SQLite handlers,
+   `CENTRAL_SCHEMA`, the SQLite owner seeding and
+   `database/migrations/central/0001_init.sql` deleted;
+   `scripts/smoke-central.ps1` replaced by `scripts/smoke-central-pg.ps1` as
+   the single Central gate; `scripts/smoke-e2e.ps1` now creates a throwaway
+   PostgreSQL cluster and starts Central with `NETCORE_CENTRAL_MIGRATE=0`;
+   both Playwright harnesses require `NETCORE_CENTRAL_DATABASE_URL`; docs
+   updated. Route structure, tests (66 total), fmt, clippy and the full
+   PostgreSQL smoke gate were re-run after the deletion.
 
 ## Non-negotiables
 
@@ -203,18 +220,17 @@ Each phase ends green on the gate before the next starts.
   by this.
 - Business requests run as `netcore_app`; platform requests as
   `netcore_platform`. A route does not choose its own role from client input.
-- A failed connection fails the request. No silent fallback to SQLite when a
-  DSN is configured.
+- A failed connection fails the request and startup. There is no silent
+  fallback: Central has no second datastore.
 - Payments and licence issue remain transactional. A half-applied payment is
   worse than a refused one.
-- The Postgres-backed claim is allowed because phase 5 is green. It does not
-  extend to TLS, pooling, or CI: those are still open and named below.
 
 ## Open items behind the claim
 
 - **No TLS.** `NoTls` only; transport encryption is unverified.
 - **No pool.** Two mutex-guarded connections, not a pool. Correct, not fast.
-- **CI unrun.** The `postgres:18` job exists but has never executed here.
+- **CI unrun.** The `postgres` and `console` jobs exist but have never
+  executed on a runner here.
 - **Login still uses `BYPASSRLS`.** The `SECURITY DEFINER` hardening above is
   not written.
 - **Self-service auth stays keyed by session identity.** Password change,
@@ -228,19 +244,25 @@ Each phase ends green on the gate before the next starts.
 
 ## Test harness
 
-`scripts/smoke-central-pg.ps1` initialises a throwaway PostgreSQL cluster with
-the same binaries as `test-postgres-rls.ps1`, applies `0001_init.postgres.sql`
-and the role bootstrap as the administrator role, starts `netcore-central`
-with `NETCORE_CENTRAL_DATABASE_URL` and `NETCORE_CENTRAL_MIGRATE=0`, and drives
-the phase-2 to phase-5 surface. Ports and data directories are temporary and
-removed on exit; the owner password, role password and token secret are
-generated per run.
+`scripts/smoke-central-pg.ps1` is the single Central gate. It initialises a
+throwaway PostgreSQL cluster with the same binaries as
+`test-postgres-rls.ps1`, applies `0001_init.postgres.sql` and the role
+bootstrap as the administrator role, grants login to both roles, starts
+`netcore-central` with `NETCORE_CENTRAL_DATABASE_URL` and
+`NETCORE_CENTRAL_MIGRATE=0`, and drives the whole HTTP surface. Ports and data
+directories are temporary and removed on exit; the owner password, role
+password and token secret are generated per run.
 
 `-Playwright -NodeBin <dir>` creates a second empty database, applies the same
 schema and grants, and runs `npm run e2e:central` with Central pointed at it.
 Adding `-Paid -AgentExe <path>` creates a third empty database and runs
 `npm run e2e:paid` with Central on Postgres and the agent on its own SQLite,
 like a real appliance.
+
+`scripts/smoke-e2e.ps1` creates its own throwaway cluster and database (port
+55434), applies the schema and bootstrap, starts Central on PostgreSQL and the
+agent on SQLite, and proves the signed-licence chain and CLI. `-PgBin` points
+at the PostgreSQL `bin` directory (default `%TEMP%\netcore-pg\pgsql\bin`).
 
 `pg_ctl start` goes through `System.Diagnostics.Process` without redirection
 because the postmaster inherits the pipe and would otherwise hold the caller

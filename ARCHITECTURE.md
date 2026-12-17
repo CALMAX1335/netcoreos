@@ -11,7 +11,7 @@ Anything not built is named as such; `DEVELOPMENT-STATUS.md` is the ledger.
 |---|---|---|
 | NetCore OS Router | `backend/crates/netcore-agent`, `openwrt/` | source complete, builds and passes tests on Windows; the musl cross-build is wired in CI but has not run here; not booted on hardware |
 | NetCore Console | `web/` | source complete; Vite build |
-| NetCore Central | `backend/crates/netcore-central` | source complete; SQLite schema, not deployed |
+| NetCore Central | `backend/crates/netcore-central` | source complete; PostgreSQL schema, not deployed |
 | NetCore CLI | `backend/crates/netcore-cli` | source complete |
 | NetCore OS Manager (Windows) | — | not written; installer build blocked on this host |
 
@@ -69,16 +69,15 @@ The router is the source of truth for its own network state. Central is the
 source of truth for commercial state. A Central outage cannot stop routing,
 DHCP, DNS or firewall operation.
 
-Central defaults to SQLite for development and local runs. Setting
-`NETCORE_CENTRAL_DATABASE_URL` switches the service to PostgreSQL.
-Authentication, user management, platform operations, plans, licences and
-billing are ported and gated on PostgreSQL 18.1. Platform staff are served on
-a `BYPASSRLS` connection; business sessions run on a second connection as
-`netcore_app`, with the tenant set transaction-locally from the authenticated
-session, and read their own businesses, routers, tickets, audit, invoices and
-payments. Both HTTP and browser suites run against it. Remaining caveats —
-database TLS, pooling, a CI run and the `SECURITY DEFINER` login hardening —
-are named in `docs/CENTRAL-POSTGRES-PORT.md`.
+Central runs only on PostgreSQL. `NETCORE_CENTRAL_DATABASE_URL` is required and
+an absent or unreachable URL fails startup; the SQLite Central path was removed
+in phase 7 (the router keeps SQLite). Platform staff are served on a `BYPASSRLS`
+connection; business sessions run on a second connection as `netcore_app`, with
+the tenant set transaction-locally from the authenticated session, and read
+their own businesses, routers, tickets, audit, invoices, payments and users.
+Both HTTP and browser suites run against it. Remaining caveats — database TLS,
+pooling, a CI run and the `SECURITY DEFINER` login hardening — are named in
+`docs/CENTRAL-POSTGRES-PORT.md`.
 
 ## 4. Licensing
 

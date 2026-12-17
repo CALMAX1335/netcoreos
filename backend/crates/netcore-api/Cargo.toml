@@ -12,7 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 argon2.workspace = true
 rand.workspace = true
 sha2.workspace = true
@@ -27,3 +27,9 @@ async-trait = "0.1"
 
 [dev-dependencies]
 serde_urlencoded = "0.7"
+
+[features]
+default = []
+# The SQLite wrapper in `db`. Only the router agent is a SQLite service;
+# netcore-central and the CLI build without it.
+sqlite = ["dep:rusqlite"]

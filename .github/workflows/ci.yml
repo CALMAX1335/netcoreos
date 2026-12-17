@@ -57,10 +57,6 @@ jobs:
           sqlite3 /tmp/agent.db < database/migrations/agent/0001_init.sql
           sqlite3 /tmp/agent.db "PRAGMA foreign_key_check;"
           sqlite3 /tmp/agent.db "SELECT COUNT(*) FROM schema_migrations;"
-      - name: Central schema applies cleanly
-        run: |
-          sqlite3 /tmp/central.db < database/migrations/central/0001_init.sql
-          sqlite3 /tmp/central.db "PRAGMA foreign_key_check;"
 
   postgres:
     runs-on: ubuntu-24.04
@@ -94,8 +90,31 @@ jobs:
 
   console:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@v4
+      - name: Create Central databases
+        run: |
+          for db in netcore_e2e_central netcore_e2e_paid; do
+            psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db"
+            psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -f database/migrations/central/0001_init.postgres.sql
+            psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -f database/tests/postgres_bootstrap.sql
+          done
+          psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE netcore_platform LOGIN PASSWORD 'ci-platform-2026'; ALTER ROLE netcore_app LOGIN PASSWORD 'ci-app-2026';"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -119,9 +138,11 @@ jobs:
         env:
           NETCORE_CENTRAL_EXE: ${{ github.workspace }}/backend/target/debug/netcore-central
           NETCORE_AGENT_EXE: ${{ github.workspace }}/backend/target/debug/netcore-agent
+          NETCORE_CENTRAL_DATABASE_URL: postgres://netcore_platform:ci-platform-2026@127.0.0.1:5432/netcore_e2e_paid
         run: npm run e2e:paid
       - name: Central console end-to-end
         working-directory: web
         env:
           NETCORE_CENTRAL_EXE: ${{ github.workspace }}/backend/target/debug/netcore-central
+          NETCORE_CENTRAL_DATABASE_URL: postgres://netcore_platform:ci-platform-2026@127.0.0.1:5432/netcore_e2e_central
         run: npm run e2e:central

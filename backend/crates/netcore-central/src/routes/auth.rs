@@ -3,24 +3,27 @@
 //! Central holds two kinds of account: platform staff (no `business_id`) and
 //! business accounts (scoped to exactly one business). The token carries the
 //! tenant, and every business-scoped route re-checks it against the database.
+//!
+//! Login and session lookups run on the platform connection because the
+//! session must be resolved before its tenant is known. User management runs
+//! on the tenant connection under row-level security; platform staff manage
+//! any business explicitly.
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use netcore_api::auth::{
-    authenticate, bearer_token, hash_password, hash_token, role_from_str, role_to_str,
+    authenticate, hash_password, hash_token, role_from_str, role_to_str,
     validate_password_strength, verify_password, AuthUser,
 };
 use netcore_api::ApiError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::auth_pg;
 use crate::state::AppState;
 use crate::CentralError;
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/auth/login", post(login))
@@ -50,88 +53,88 @@ pub(crate) fn client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "direct".to_string())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct PasswordRequest {
+    pub(crate) current_password: String,
+    pub(crate) new_password: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NewUserRequest {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) role: String,
+    pub(crate) business_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PatchUserRequest {
+    pub(crate) active: Option<bool>,
+    pub(crate) role: Option<String>,
+    pub(crate) password: Option<String>,
+}
+
 pub async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::login(state, headers, req).await;
-    }
+    let pg = state.pg.clone();
     let ip = client_ip(&headers);
     if let Err(wait) = state.limiter.check(&ip) {
         return Err(CentralError::Api(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             format!("too many failed sign-ins; try again in {wait} seconds"),
         )));
     }
 
     let username = req.username.trim().to_string();
-    let row: Option<(String, Option<String>, String, String, i64)> = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT id, business_id, password_hash, role, active FROM users WHERE username = ?1",
-            [&username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    })?;
-
-    let Some((user_id, business_id, password_hash, role_str, active)) = row else {
+    let Some(row) = pg.login_user(&username).await? else {
         state.limiter.failure(&ip);
         return Err(CentralError::Api(ApiError::unauthorized(
             "invalid username or password",
         )));
     };
-    if active != 1 || !verify_password(&req.password, &password_hash) {
+    if !row.active || !verify_password(&req.password, &row.password_hash) {
         state.limiter.failure(&ip);
         return Err(CentralError::Api(ApiError::unauthorized(
             "invalid username or password",
         )));
     }
-    let Some(role) = role_from_str(&role_str) else {
+    let Some(role) = role_from_str(&row.role) else {
         return Err(CentralError::Api(ApiError::internal(
             "stored role is not recognised",
         )));
     };
 
-    let tenant = business_id
+    let tenant = row
+        .business_id
         .clone()
         .unwrap_or_else(|| "platform".to_string());
     let now = Utc::now();
-    let (token, claims) = state.issuer.issue(&user_id, &username, role, &tenant, now);
-
+    let (token, claims) = state.issuer.issue(&row.id, &username, role, &tenant, now);
     let token_hash = hash_token(&token);
-    let session_id = claims.sid.clone();
-    let created = now.to_rfc3339();
-    let expires_at = claims.exp;
-    state.db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO sessions (id, user_id, token_hash, expires_at, revoked, created_at, ip)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-            rusqlite::params![session_id, user_id, token_hash, expires_at, created, ip],
-        )
-    })?;
-    state.db.with_conn(|c| {
-        c.execute(
-            "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
-            rusqlite::params![created, user_id],
-        )
-    })?;
+    pg.insert_session(
+        &claims.sid,
+        row.business_id.as_deref(),
+        &row.id,
+        &token_hash,
+        claims.exp,
+        &ip,
+    )
+    .await?;
+    pg.touch_login(&row.id).await?;
     state.limiter.success(&ip);
 
     Ok(Json(json!({
         "token": token,
-        "expires_at": expires_at,
+        "expires_at": claims.exp,
         "user": {
-            "id": user_id,
+            "id": row.id,
             "username": username,
             "role": role_to_str(role),
-            "business_id": business_id,
+            "business_id": row.business_id,
         }
     })))
 }
@@ -140,15 +143,8 @@ pub async fn logout(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::logout(state, user).await;
-    }
-    state.db.with_conn(|c| {
-        c.execute(
-            "UPDATE sessions SET revoked = 1 WHERE id = ?1",
-            [&user.session_id],
-        )
-    })?;
+    let pg = &state.pg;
+    pg.revoke_session(&user.session_id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -156,33 +152,18 @@ pub async fn me(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::me(state, user).await;
-    }
     let business = if user.tenant_id == "platform" {
         Value::Null
     } else {
-        state
-            .db
-            .with_conn(|c| {
-                c.query_row(
-                    "SELECT id, name, status FROM businesses WHERE id = ?1",
-                    [&user.tenant_id],
-                    |r| {
-                        Ok(json!({
-                            "id": r.get::<_, String>(0)?,
-                            "name": r.get::<_, String>(1)?,
-                            "status": r.get::<_, String>(2)?,
-                        }))
-                    },
-                )
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(other),
-                })
-            })?
-            .unwrap_or(Value::Null)
+        let pg = &state.pg;
+        match pg.business_summary(&user.tenant_id).await? {
+            Some((id, name, status)) => json!({
+                "id": id,
+                "name": name,
+                "status": status,
+            }),
+            None => Value::Null,
+        }
     };
 
     Ok(Json(json!({
@@ -198,30 +179,19 @@ pub async fn me(
     })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PasswordRequest {
-    pub(crate) current_password: String,
-    pub(crate) new_password: String,
-}
-
 pub async fn change_password(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<PasswordRequest>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::change_password(state, headers, req).await;
-    }
     let user = authenticate(&headers, &state, Utc::now())
         .await
         .map_err(CentralError::Api)?;
-    let current: String = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT password_hash FROM users WHERE id = ?1",
-            [&user.user_id],
-            |r| r.get(0),
-        )
-    })?;
+    let Some(current) = state.pg.password_hash(&user.user_id).await? else {
+        return Err(CentralError::Api(ApiError::internal(
+            "authenticated user has no row",
+        )));
+    };
     if !verify_password(&req.current_password, &current) {
         return Err(CentralError::Api(ApiError::unauthorized(
             "current password is incorrect",
@@ -229,24 +199,20 @@ pub async fn change_password(
     }
     validate_password_strength(&req.new_password).map_err(CentralError::Api)?;
     let new_hash = hash_password(&req.new_password).map_err(CentralError::Api)?;
-    state.db.with_conn(|c| {
-        c.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-            rusqlite::params![new_hash, user.user_id],
-        )?;
-        c.execute(
-            "UPDATE sessions SET revoked = 1 WHERE user_id = ?1 AND id <> ?2",
-            rusqlite::params![user.user_id, user.session_id],
+    state
+        .pg
+        .change_password(&user.user_id, &new_hash, &user.session_id)
+        .await?;
+    state
+        .audit(
+            Some(&user),
+            None,
+            "auth.password_changed",
+            Some(&user.user_id),
+            None,
+            None,
         )
-    })?;
-    state.audit(
-        Some(&user),
-        None,
-        "auth.password_changed",
-        Some(&user.user_id),
-        None,
-        None,
-    );
+        .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -254,47 +220,30 @@ pub async fn list_users(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::list_users(state, user).await;
-    }
     state.require(&user, netcore_core::rbac::Permission::ManageUsers)?;
     let scope = state.scope(&user)?;
-    let rows = state.db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, username, role, active, business_id, created_at, last_login_at
-             FROM users ORDER BY created_at",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "username": r.get::<_, String>(1)?,
-                    "role": r.get::<_, String>(2)?,
-                    "active": r.get::<_, i64>(3)? != 0,
-                    "business_id": r.get::<_, Option<String>>(4)?,
-                    "created_at": r.get::<_, String>(5)?,
-                    "last_login_at": r.get::<_, Option<String>>(6)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
-    let rows: Vec<Value> = rows
+    let rows = state
+        .pg
+        .list_users(scope.as_deref())
+        .await?
         .into_iter()
         .filter(|u| match &scope {
             None => true,
-            Some(id) => u["business_id"].as_str() == Some(id.as_str()),
+            Some(id) => u.business_id.as_deref() == Some(id.as_str()),
         })
-        .collect();
+        .map(|u| {
+            json!({
+                "id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "active": u.active,
+                "business_id": u.business_id,
+                "created_at": u.created_at,
+                "last_login_at": u.last_login_at,
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(Json(json!({ "users": rows })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct NewUserRequest {
-    pub(crate) username: String,
-    pub(crate) password: String,
-    pub(crate) role: String,
-    pub(crate) business_id: Option<String>,
 }
 
 pub async fn create_user(
@@ -302,15 +251,10 @@ pub async fn create_user(
     user: AuthUser,
     Json(req): Json<NewUserRequest>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::create_user(state, user, req).await;
-    }
     state.require(&user, netcore_core::rbac::Permission::ManageUsers)?;
     let role = role_from_str(req.role.trim())
         .ok_or_else(|| CentralError::Api(ApiError::validation("unknown role")))?;
 
-    // A business account can only create users for itself, and can never
-    // create platform staff.
     let scope = state.scope(&user)?;
     let business_id = match (&scope, &user.role) {
         (_, netcore_core::rbac::Role::PlatformOwner)
@@ -344,7 +288,6 @@ pub async fn create_user(
     validate_password_strength(&req.password).map_err(CentralError::Api)?;
     let hash = hash_password(&req.password).map_err(CentralError::Api)?;
     let id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
     let username = req.username.trim().to_string();
     if username.len() < 3 {
         return Err(CentralError::Api(ApiError::validation(
@@ -352,21 +295,26 @@ pub async fn create_user(
         )));
     }
 
-    state.db.with_conn(|c| {
-        c.execute(
-            "INSERT INTO users (id, business_id, username, password_hash, role, active, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-            rusqlite::params![id, business_id, username, hash, role_to_str(role), now],
+    state
+        .pg
+        .insert_user(
+            &id,
+            business_id.as_deref(),
+            &username,
+            &hash,
+            role_to_str(role),
         )
-    })?;
-    state.audit(
-        Some(&user),
-        business_id.as_deref(),
-        "user.created",
-        Some(&id),
-        Some(&format!("role={}", role_to_str(role))),
-        None,
-    );
+        .await?;
+    state
+        .audit(
+            Some(&user),
+            business_id.as_deref(),
+            "user.created",
+            Some(&id),
+            Some(&format!("role={}", role_to_str(role))),
+            None,
+        )
+        .await;
     Ok(Json(json!({
         "id": id,
         "username": username,
@@ -375,37 +323,18 @@ pub async fn create_user(
     })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PatchUserRequest {
-    pub(crate) active: Option<bool>,
-    pub(crate) role: Option<String>,
-    pub(crate) password: Option<String>,
-}
-
 pub async fn patch_user(
     State(state): State<AppState>,
     actor: AuthUser,
-    axum::extract::Path(id): axum::extract::Path<String>,
+    Path(id): Path<String>,
     Json(req): Json<PatchUserRequest>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return auth_pg::patch_user(state, actor, id, req).await;
-    }
     state.require(&actor, netcore_core::rbac::Permission::ManageUsers)?;
+    let scope = state.scope(&actor)?;
 
-    let target: Option<(Option<String>, String, i64)> = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT business_id, role, active FROM users WHERE id = ?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    })?;
-    let Some((target_business, target_role, target_active)) = target else {
+    let Some((target_business, target_role, target_active)) =
+        state.pg.user_scope(&id, scope.as_deref()).await?
+    else {
         return Err(CentralError::Api(ApiError::not_found("user not found")));
     };
     if let Some(biz) = &target_business {
@@ -422,31 +351,20 @@ pub async fn patch_user(
     }
 
     if let Some(active) = req.active {
-        // Never leave the platform without an active owner.
         if !active && role_from_str(&target_role) == Some(netcore_core::rbac::Role::PlatformOwner) {
-            let owners: i64 = state.db.with_conn(|c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM users WHERE role = 'platform_owner' AND active = 1",
-                    [],
-                    |r| r.get(0),
-                )
-            })?;
-            if owners <= 1 && target_active == 1 {
+            let owners = state.pg.count_active_owners().await?;
+            if owners <= 1 && target_active {
                 return Err(CentralError::Api(ApiError::conflict(
                     "the last active platform owner cannot be deactivated",
                 )));
             }
         }
-        state.db.with_conn(|c| {
-            c.execute(
-                "UPDATE users SET active = ?1 WHERE id = ?2",
-                rusqlite::params![i64::from(active), id],
-            )
-        })?;
+        let pg = &state.pg;
+        pg.set_user_active(&id, active, target_business.as_deref())
+            .await?;
         if !active {
-            state.db.with_conn(|c| {
-                c.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?1", [&id])
-            })?;
+            pg.revoke_user_sessions(&id, target_business.as_deref())
+                .await?;
         }
     }
 
@@ -460,38 +378,30 @@ pub async fn patch_user(
                 "only the platform owner may grant the owner role",
             )));
         }
-        state.db.with_conn(|c| {
-            c.execute(
-                "UPDATE users SET role = ?1 WHERE id = ?2",
-                rusqlite::params![role_to_str(role), id],
-            )
-        })?;
+        state
+            .pg
+            .set_user_role(&id, role_to_str(role), target_business.as_deref())
+            .await?;
     }
 
     if let Some(password) = req.password {
         validate_password_strength(&password).map_err(CentralError::Api)?;
         let hash = hash_password(&password).map_err(CentralError::Api)?;
-        state.db.with_conn(|c| {
-            c.execute(
-                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-                rusqlite::params![hash, id],
-            )?;
-            c.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?1", [&id])
-        })?;
+        state
+            .pg
+            .reset_user_password(&id, &hash, target_business.as_deref())
+            .await?;
     }
 
-    state.audit(
-        Some(&actor),
-        target_business.as_deref(),
-        "user.updated",
-        Some(&id),
-        None,
-        None,
-    );
+    state
+        .audit(
+            Some(&actor),
+            target_business.as_deref(),
+            "user.updated",
+            Some(&id),
+            None,
+            None,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
-}
-
-/// Re-exported so route modules share one header parser.
-pub fn _bearer(headers: &HeaderMap) -> Option<String> {
-    bearer_token(headers)
 }

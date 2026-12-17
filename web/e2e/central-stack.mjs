@@ -1,12 +1,15 @@
 // Central-only harness for the platform console suite.
 //
-// Starts a real netcore-central with a throwaway database and a deterministic
-// Ed25519 signing key, then stays alive while Playwright drives the built
-// console. Nothing is mocked and no browser state is seeded: the test signs in
-// through the form with the owner password this process generated.
+// Starts a real netcore-central against an empty PostgreSQL database and a
+// deterministic Ed25519 signing key, then stays alive while Playwright drives
+// the built console. Nothing is mocked and no browser state is seeded: the
+// test signs in through the form with the owner password this process
+// generated. scripts/smoke-central-pg.ps1 -Playwright creates the database
+// with the schema and role grants.
 //
 // Required environment:
-//   NETCORE_CENTRAL_EXE   path to netcore-central(.exe)
+//   NETCORE_CENTRAL_EXE          path to netcore-central(.exe)
+//   NETCORE_CENTRAL_DATABASE_URL postgres:// URL for an empty, migrated database
 //
 // Optional:
 //   NETCORE_E2E_CENTRAL_PORT  default 19094
@@ -25,6 +28,13 @@ const statePath = path.join(here, ".central-state.json");
 const centralExe = process.env.NETCORE_CENTRAL_EXE;
 if (!centralExe) {
   console.error("[central-stack] NETCORE_CENTRAL_EXE must point at a built binary");
+  process.exit(1);
+}
+const centralDbUrl = process.env.NETCORE_CENTRAL_DATABASE_URL;
+if (!centralDbUrl) {
+  console.error(
+    "[central-stack] NETCORE_CENTRAL_DATABASE_URL must point at an empty PostgreSQL database with the Central schema applied",
+  );
   process.exit(1);
 }
 
@@ -118,8 +128,7 @@ async function main() {
       ...process.env,
       NETCORE_DEV: "1",
       NETCORE_BIND: `127.0.0.1:${centralPort}`,
-      NETCORE_DATA_DIR: root,
-      NETCORE_DB: path.join(root, "central.db"),
+      NETCORE_CENTRAL_DATABASE_URL: centralDbUrl,
       NETCORE_TOKEN_SECRET: tokenSecret,
       NETCORE_CENTRAL_ADMIN_PASSWORD: ownerPassword,
       NETCORE_LICENSE_SIGNING_KEY: signingKey,

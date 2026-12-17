@@ -23,15 +23,15 @@ NETCORE-OS/
   web/                React + TypeScript console served by the router
   openwrt/            ImageBuilder script, procd init, first-boot defaults, package Makefile
   branding/           Original SVG identity
-  database/           Router (SQLite) and Central schema migrations
+  database/           Router (SQLite) and Central (PostgreSQL) schema migrations
   docs/               API reference and install guide
   .github/workflows/  CI and the manual image build
   releases/           Build artifacts and checksums (generated; not present yet)
 ```
 
-The Windows manager and the Central frontend are not in this tree yet. They
-are listed in `DEVELOPMENT-STATUS.md` as work that has not been built, not as
-work that exists.
+The Windows manager is not in this tree yet. It is listed in
+`DEVELOPMENT-STATUS.md` as work that has not been built, not as work that
+exists.
 
 ## Build
 
@@ -51,11 +51,13 @@ The agent's HTTP surface can be checked without a router:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-agent.ps1
 ```
 
-Three smoke scripts exist: `smoke-agent.ps1` (Community router surface),
-`smoke-central.ps1` (platform billing and tenant isolation), and
-`smoke-e2e.ps1` (Central signs a licence, the agent verifies it offline, paid
-modules unlock, and the CLI operates the router). Each uses throwaway
-directories and process-scoped PowerShell flags.
+Three smoke scripts exist: `smoke-agent.ps1` (Community router surface on
+SQLite), `smoke-central-pg.ps1` (Central on a throwaway PostgreSQL cluster:
+platform billing and tenant isolation, with `-Playwright -Paid` for both
+browser suites), and `smoke-e2e.ps1` (Central signs a licence, the agent
+verifies it offline, paid modules unlock, and the CLI operates the router; it
+also starts a throwaway PostgreSQL cluster). Each uses throwaway directories
+and process-scoped PowerShell flags.
 
 On Windows without elevation, the Rust backend, CLI and console can be built
 and tested; the OS image cannot. See `ENVIRONMENT-REPORT.md` and

@@ -5,6 +5,7 @@ use serde_json::json;
 
 use netcore_core::error::CoreError;
 
+#[cfg(feature = "sqlite")]
 use crate::db::DbError;
 
 /// Uniform error envelope: `{"error":{"code":"...","message":"..."}}`.
@@ -95,6 +96,7 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+#[cfg(feature = "sqlite")]
 impl From<DbError> for ApiError {
     fn from(e: DbError) -> Self {
         match e {
@@ -125,6 +127,7 @@ impl From<CoreError> for ApiError {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl From<rusqlite::Error> for ApiError {
     fn from(e: rusqlite::Error) -> Self {
         match &e {

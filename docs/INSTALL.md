@@ -11,6 +11,7 @@ happened; see `DEVELOPMENT-STATUS.md`.
 | Rust | 1.100.1, `x86_64-pc-windows-gnu` | `rustup` default host on this machine |
 | MinGW-w64 | 16.2.0 (WinLibs, UCRT, posix, SEH) | Provides `gcc`, `dlltool`, `ar` for `rusqlite`'s bundled SQLite. On Windows set its `bin` directory first on `PATH`. |
 | Node.js | v26.14.0 | `npm` ships with it. `npm.ps1` may be blocked by the execution policy; use `npm.cmd`. |
+| PostgreSQL | 18.1 (Windows binaries) | Central's only datastore, plus the smoke gates' throwaway clusters. Default `%TEMP%\netcore-pg\pgsql\bin`; `-PgBin` overrides. |
 | Linux host | Ubuntu 24.04 | Required for the OpenWrt ImageBuilder. Not emulated here. |
 
 On Windows:
@@ -88,12 +89,22 @@ available and paid modules are refused. That is the intended default.
 
 ## 4. Run NetCore Central
 
-Central is the platform operator's service. It has its own database and its
-own payment/SMS configuration; it never reuses a router's credentials.
+Central is the platform operator's service. It has its own PostgreSQL database
+and its own payment/SMS configuration; it never reuses a router's credentials.
+There is no SQLite backend for Central.
+
+Apply the schema and role bootstrap as an administrator:
+
+```bash
+psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f database/migrations/central/0001_init.postgres.sql
+psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f database/tests/postgres_bootstrap.sql
+```
+
+Then start the service:
 
 ```bash
 export NETCORE_BIND=127.0.0.1:9090
-export NETCORE_DATA_DIR=./central-data
+export NETCORE_CENTRAL_DATABASE_URL="postgres://netcore_platform:<password>@127.0.0.1:5432/netcore_central"
 export NETCORE_TOKEN_SECRET="$(openssl rand -hex 32)"
 export NETCORE_LICENSE_SIGNING_KEY="$(openssl rand -hex 32)"   # Ed25519 seed
 ./target/release/netcore-central
@@ -107,13 +118,11 @@ On first start Central creates an `owner` account. Set
 `NETCORE_CENTRAL_ADMIN_PASSWORD` to choose the password, or read the generated
 one from the console. Change it after signing in.
 
-The development build applies the SQLite schema and defaults to SQLite.
-Setting `NETCORE_CENTRAL_DATABASE_URL` switches the whole service to
-PostgreSQL: authentication, user management, platform operations, plans,
-licences, billing, and the business-scoped reads and writes those roles can
-reach. Platform staff run on the login in that URL, which needs `BYPASSRLS`.
-Business sessions run on a second connection that must be `netcore_app`, the
-role the row-level policies are written for. Grant membership once:
+`NETCORE_CENTRAL_DATABASE_URL` is required: an absent or unreachable URL fails
+startup instead of falling back. Platform staff run on the login in that URL,
+which needs `BYPASSRLS`. Business sessions run on a second connection that must
+be `netcore_app`, the role the row-level policies are written for. Grant
+membership once:
 
 ```sql
 GRANT netcore_app TO netcore_platform;   -- one direction only
@@ -144,19 +153,6 @@ browser suites with Central on PostgreSQL. Remaining limits: the connection
 uses `NoTls`, there is one connection per role rather than a pool, and the CI
 job has not run here. See `docs/CENTRAL-POSTGRES-PORT.md`.
 
-To check Central's HTTP flow end to end, run the smoke test. It starts a
-throwaway instance on port 19090 with a deterministic signing key, creates a
-plan, two businesses and an invoice, records and replays a payment, asserts
-the refusals, proves a second business cannot read or pay the first
-business's invoice, and issues a licence:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central.ps1 `
-  -CentralExe .\target\debug\netcore-central.exe
-```
-
-The signing key in that script exists only for the smoke run. Never reuse it.
-
 To prove the full commercial chain — Central signs, the router verifies
 offline, paid modules unlock, the CLI operates the router — run:
 
@@ -167,12 +163,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-e2e.ps1 `
   -CliExe .\target\debug\netcore.exe
 ```
 
-It starts Central and the agent as separate processes, fetches the verifying
-key from `GET /api/v1/license-public-key`, writes the signed licence to disk,
-and asserts that the agent reports `professional` with the paid modules
-enabled. It then uses the CLI to create a customer, issue and pay an invoice,
-export a backup, and create a hotspot user — the same operation Community
-refuses. Each run uses a fresh temporary directory and smoke-only keys.
+It starts a throwaway PostgreSQL cluster for Central and the agent as separate
+processes, fetches the verifying key from `GET /api/v1/license-public-key`,
+writes the signed licence to disk, and asserts that the agent reports
+`professional` with the paid modules enabled. It then uses the CLI to create a
+customer, issue and pay an invoice, export a backup, and create a hotspot user
+— the same operation Community refuses. Each run uses a fresh temporary
+directory, a throwaway cluster and smoke-only keys. `-PgBin` points at the
+PostgreSQL `bin` directory (default `%TEMP%\netcore-pg\pgsql\bin`).
 
 ## 5. Run the console
 
@@ -199,8 +197,23 @@ The licence-gated path has an automated browser test. It starts the real
 Central and agent binaries, has Central sign a Professional licence, has the
 agent verify it offline, seeds a customer, then creates a package, attaches it
 to the customer, issues and pays the subscription invoice, and confirms the
-subscription activates. Build the workspace first, point the suite at the
-binaries, and run it:
+subscription activates. Central needs an empty, migrated PostgreSQL database
+named by `NETCORE_CENTRAL_DATABASE_URL`; the agent uses its own temporary
+SQLite file.
+
+The full gate creates a throwaway cluster, prepares both the paid and Central
+databases, runs both suites and removes everything on exit:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central-pg.ps1 `
+  -CentralExe D:\netcore-target\debug\netcore-central.exe `
+  -AgentExe D:\netcore-target\debug\netcore-agent.exe `
+  -Playwright -Paid -NodeBin C:\path\to\node-v26.14.0-win-x64
+```
+
+To run Playwright directly, prepare a PostgreSQL database (apply
+`0001_init.postgres.sql` and `postgres_bootstrap.sql`), build the workspace and
+console, then run:
 
 ```powershell
 cd web
@@ -208,13 +221,15 @@ npm ci
 npx playwright install chromium
 $env:NETCORE_CENTRAL_EXE = "D:\netcore-target\debug\netcore-central.exe"
 $env:NETCORE_AGENT_EXE = "D:\netcore-target\debug\netcore-agent.exe"
+$env:NETCORE_CENTRAL_DATABASE_URL = "postgres://netcore_platform:<password>@127.0.0.1:5432/netcore_e2e"
 npm run e2e:paid
 ```
 
 The harness uses ports 8080 (agent), 19092 (Central) and 4173 (preview); it
 refuses to start if one is already listening. Test-only keys and passwords are
 generated inside a temporary directory and never reused. The `console` job in
-`.github/workflows/ci.yml` runs the same suite on Ubuntu.
+`.github/workflows/ci.yml` provisions a `postgres:18` service for the same
+suites on Ubuntu.
 
 ### Central platform console
 
@@ -225,11 +240,16 @@ from the same design system; the router console stays at `index.html`. It asks
 for the Central service address at sign-in because Central runs on a different
 host from the router, and stores that address in the browser only.
 
+The same PostgreSQL requirement applies: the suite's harness needs
+`NETCORE_CENTRAL_DATABASE_URL` for an empty, migrated database. Prepare one as
+above, then run:
+
 ```powershell
 cd web
 npm ci
 npx playwright install chromium
 $env:NETCORE_CENTRAL_EXE = "D:\netcore-target\debug\netcore-central.exe"
+$env:NETCORE_CENTRAL_DATABASE_URL = "postgres://netcore_platform:<password>@127.0.0.1:5432/netcore_e2e_central"
 npm run e2e:central
 ```
 
@@ -301,5 +321,7 @@ boot the image.
 | `dlltool.exe: program not found` | MinGW `bin` is not on `PATH` | prepend the WinLibs `mingw64\bin` directory |
 | `npm.ps1 cannot be loaded` | PowerShell execution policy | call `npm.cmd`, or use `cmd /c npm ci` |
 | Agent exits with `NETCORE_TOKEN_SECRET is required` | production mode without a secret | set a 32-byte secret, or `NETCORE_DEV=1` for local work only |
+| Central exits with `NETCORE_CENTRAL_DATABASE_URL is required` | Central runs only on PostgreSQL | apply the schema, then set the DSN for a migrated database |
+| Central exits with `tenant role unavailable` | service login cannot assume `netcore_app` | `GRANT netcore_app TO netcore_platform` or set `NETCORE_CENTRAL_APP_DATABASE_URL` |
 | Central returns 503 on licence issue | no signing key configured | set `NETCORE_LICENSE_SIGNING_KEY` and restart |
 | Console shows `feed offline` | WebSocket blocked or agent not running | check the agent log and the nginx upgrade headers |

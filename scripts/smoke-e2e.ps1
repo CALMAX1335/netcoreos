@@ -13,6 +13,10 @@
 # Nothing here is simulated. If any step disagrees, the script fails and
 # prints both service logs.
 #
+# Needs the PostgreSQL binaries (default %TEMP%\netcore-pg\pgsql\bin; pass
+# -PgBin to override). It creates a throwaway cluster on port 55434 for
+# Central's database; the agent keeps its own SQLite file.
+#
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-e2e.ps1
 
@@ -21,8 +25,10 @@ param(
     [string]$AgentExe = "$PSScriptRoot\..\target\debug\netcore-agent.exe",
     [string]$CliExe = "$PSScriptRoot\..\target\debug\netcore.exe",
     [string]$Root = "$env:TEMP\netcore-e2e",
+    [string]$PgBin = "$env:TEMP\netcore-pg\pgsql\bin",
     [int]$CentralPort = 19091,
-    [int]$AgentPort = 18083
+    [int]$AgentPort = 18083,
+    [int]$PgPort = 55434
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,11 +42,34 @@ $CentralExe = (Resolve-Path $CentralExe).Path
 $AgentExe = (Resolve-Path $AgentExe).Path
 $CliExe = (Resolve-Path $CliExe).Path
 
+$repo = Split-Path -Parent $PSScriptRoot
+$migration = Join-Path $repo "database\migrations\central\0001_init.postgres.sql"
+$bootstrap = Join-Path $repo "database\tests\postgres_bootstrap.sql"
+$initdb = Join-Path $PgBin "initdb.exe"
+$pgctl = Join-Path $PgBin "pg_ctl.exe"
+$psql = Join-Path $PgBin "psql.exe"
+$createdb = Join-Path $PgBin "createdb.exe"
+$isready = Join-Path $PgBin "pg_isready.exe"
+foreach ($exe in @($initdb, $pgctl, $psql, $createdb, $isready)) {
+    if (-not (Test-Path $exe)) { throw "PostgreSQL binary not found: $exe" }
+}
+foreach ($file in @($migration, $bootstrap)) {
+    if (-not (Test-Path $file)) { throw "SQL file not found: $file" }
+}
+
 if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
 $centralDir = Join-Path $Root "central"
 $agentDir = Join-Path $Root "agent"
 $cliAppData = Join-Path $Root "appdata"
+$pgData = Join-Path $Root "pg"
 New-Item -ItemType Directory -Path $centralDir, $agentDir, $cliAppData -Force | Out-Null
+
+$pgUser = "netcore_platform"
+$pgPassword = "pg-e2e-2026"
+$pgDb = "netcore_e2e"
+$dsn = "postgres://${pgUser}:${pgPassword}@127.0.0.1:$PgPort/$pgDb"
+$pgStarted = $false
+$pgLog = Join-Path $Root "postgres.log"
 
 $ownerPassword = "E2E-Central-Owner-2026"
 $agentPassword = "E2E-Agent-Admin-2026"
@@ -95,13 +124,71 @@ function Invoke-Cli {
     $out
 }
 
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments)
+    $ErrorActionPreference = "Continue"
+    $out = & $Exe @Arguments 2>&1 | Out-String
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+}
+
+# `pg_ctl start` is different: the postmaster inherits the pipe and keeps it
+# open, so a captured call would wait for EOF forever. It runs through
+# System.Diagnostics.Process with no redirection and is judged by exit code.
+function Invoke-PgCtl {
+    param([string[]]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $pgctl
+    $psi.Arguments = ($Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + $_ + '"' } else { $_ }
+    }) -join ' '
+    $psi.UseShellExecute = $false
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.WaitForExit()
+    return $proc.ExitCode
+}
+
+function Wait-Pg {
+    for ($i = 0; $i -lt 80; $i++) {
+        & $isready -h 127.0.0.1 -p $PgPort 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "postgres did not accept connections on $PgPort; see $pgLog"
+}
+
 $failed = $false
 try {
+    # ---- Throwaway PostgreSQL cluster for Central ------------------------
+    $r = Invoke-Native $initdb @("-D", $pgData, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--no-sync")
+    if ($r.Code -ne 0) { throw "initdb failed (exit $($r.Code)):`n$($r.Output)" }
+    Add-Content -Path (Join-Path $pgData "postgresql.conf") -Value "`n# netcore smoke harness`nport = $PgPort`nlisten_addresses = '127.0.0.1'`n"
+
+    $code = Invoke-PgCtl @("-D", $pgData, "-l", $pgLog, "-w", "start")
+    if ($code -ne 0) { throw "pg_ctl start failed (exit $code); see $pgLog" }
+    $pgStarted = $true
+    Wait-Pg
+
+    $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $pgDb)
+    if ($r.Code -ne 0) { throw "createdb failed (exit $($r.Code)):`n$($r.Output)" }
+    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+    if ($r.Code -ne 0) { throw "schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
+    if ($r.Code -ne 0) { throw "bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
+
+    # The service connects as the platform role, which bypasses RLS for the
+    # authentication lookup. The schema is applied here by the administrator
+    # role; the service is started with NETCORE_CENTRAL_MIGRATE=0.
+    $grant = "ALTER ROLE $pgUser LOGIN PASSWORD '$pgPassword'; " +
+             "ALTER ROLE netcore_app LOGIN PASSWORD 'pg-e2e-app-2026';"
+    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-c", $grant)
+    if ($r.Code -ne 0) { throw "service role setup failed (exit $($r.Code)):`n$($r.Output)" }
+    "postgres                ok  cluster ready on port $PgPort"
+
     # ---- Central: sign a licence -----------------------------------------
     $env:NETCORE_DEV = "1"
     $env:NETCORE_BIND = "127.0.0.1:$CentralPort"
-    $env:NETCORE_DATA_DIR = $centralDir
-    $env:NETCORE_DB = Join-Path $centralDir "central.db"
+    $env:NETCORE_CENTRAL_DATABASE_URL = $dsn
+    $env:NETCORE_CENTRAL_MIGRATE = "0"
     $env:NETCORE_CENTRAL_ADMIN_PASSWORD = $ownerPassword
     $env:NETCORE_LICENSE_SIGNING_KEY = $signingKey
     $env:RUST_LOG = "warn"
@@ -109,8 +196,9 @@ try {
     $centralProc = Start-Process -FilePath $CentralExe -RedirectStandardOutput $centralLog `
         -RedirectStandardError "$centralLog.err" -PassThru -NoNewWindow
 
-    Wait-Health $centralUrl "central" | Out-Null
-    "central health          ok"
+    $health = Wait-Health $centralUrl "central"
+    if ($health.database -ne "postgres") { throw "central reports database '$($health.database)'" }
+    "central health          ok  database=postgres"
 
     $login = Call-Api $centralUrl POST "/auth/login" @{ username = "owner"; password = $ownerPassword }
     $owner = $login.token
@@ -260,6 +348,9 @@ finally {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             $p.WaitForExit(5000) | Out-Null
         }
+    }
+    if ($pgStarted) {
+        $null = Invoke-PgCtl @("-D", $pgData, "-m", "immediate", "stop")
     }
     Get-ChildItem Env:NETCORE_* | ForEach-Object { Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue }
     $env:APPDATA = $origAppData

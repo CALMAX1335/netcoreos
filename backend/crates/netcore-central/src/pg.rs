@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls, Row};
 
-use crate::{CentralConfig, CentralError};
+use crate::CentralError;
 
 pub const PG_SCHEMA: &str =
     include_str!("../../../../database/migrations/central/0001_init.postgres.sql");
@@ -574,7 +574,7 @@ impl PgDb {
         Ok(changed)
     }
 
-    /// Upsert a settings map in one transaction, matching the SQLite path.
+    /// Upsert a settings map in one transaction.
     pub async fn set_settings(&self, entries: &[(String, String)]) -> Result<(), CentralError> {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
@@ -592,7 +592,7 @@ impl PgDb {
     }
 
     /// Replace the active licence and keep the subscription in step, in one
-    /// transaction. Mirrors the SQLite path in `licensing::issue_license`.
+    /// transaction. Writes the licence row and updates the subscription in step.
     pub async fn write_license(&self, w: &LicenseWrite<'_>) -> Result<(), CentralError> {
         let mut client = self.client.lock().await;
         let tx = client.transaction().await?;
@@ -745,7 +745,7 @@ impl PgDb {
     }
 
     /// Void only an unpaid invoice, in one statement plus a read to explain a
-    /// miss. Mirrors the SQLite path.
+    /// miss.
     pub async fn void_invoice(&self, id: &str) -> Result<VoidOutcome, CentralError> {
         let client = self.client.lock().await;
         let changed = client
@@ -909,8 +909,8 @@ async fn payment_tx(
     })
 }
 
-/// Open one connection with the retry policy used at startup. A configured
-/// URL never falls back to SQLite.
+/// Open one connection with the retry policy used at startup. A failed
+/// connection fails startup; there is no fallback.
 async fn connect_client(url: &str) -> Result<Client, CentralError> {
     let mut last_error = None;
     for attempt in 0..CONNECT_ATTEMPTS {
@@ -950,12 +950,5 @@ fn user_row(r: tokio_postgres::Row) -> UserRow {
         business_id: r.get(4),
         created_at: created.to_rfc3339(),
         last_login_at: last.map(|t| t.to_rfc3339()),
-    }
-}
-
-impl CentralConfig {
-    /// True when this process serves the PostgreSQL backend.
-    pub fn uses_postgres(&self) -> bool {
-        self.database_url.is_some()
     }
 }

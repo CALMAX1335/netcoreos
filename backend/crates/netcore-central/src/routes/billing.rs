@@ -1,23 +1,26 @@
-//! Platform invoicing: what each ISP owes the platform operator.
+//! Platform invoicing on the PostgreSQL backend.
 //!
-//! This is separate from the router's own billing. The router bills the ISP's
-//! subscribers; Central bills the ISP for its licence. The two payment
-//! configurations never share credentials.
+//! Platform staff issue and void invoices on the platform connection;
+//! business sessions read their own invoices and pay their own through the
+//! tenant connection under row-level security. The manual-payment rules are
+//! unchanged: electronic methods are refused with 422, overpayment with 409,
+//! and an idempotency key replays its original receipt.
 
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Datelike, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use netcore_api::auth::AuthUser;
 use netcore_api::error::Page;
 use netcore_api::ApiError;
 use netcore_core::rbac::Permission;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio_postgres::Row;
 
+use crate::pg::{InvoiceWrite, PaymentOutcome, PaymentWrite, VoidOutcome};
 use crate::state::AppState;
 use crate::CentralError;
-
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/invoices", get(list_invoices).post(create_invoice))
@@ -35,53 +38,90 @@ pub(crate) struct InvoiceQuery {
     pub(crate) page: Page,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct NewInvoice {
+    pub(crate) business_id: String,
+    pub(crate) amount_cents: i64,
+    pub(crate) currency: Option<String>,
+    pub(crate) due_days: Option<i64>,
+    pub(crate) description: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NewPayment {
+    pub(crate) amount_cents: i64,
+    pub(crate) method: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) idempotency_key: String,
+    pub(crate) note: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PaymentQuery {
+    pub(crate) business_id: Option<String>,
+    #[serde(flatten)]
+    pub(crate) page: Page,
+}
+
+fn ts(row: &Row, i: usize) -> String {
+    row.get::<_, DateTime<Utc>>(i).to_rfc3339()
+}
+
+fn date(row: &Row, i: usize) -> String {
+    row.get::<_, NaiveDate>(i).to_string()
+}
+
+fn pg_of(state: &AppState) -> &crate::pg::PgDb {
+    &state.pg
+}
+
 pub async fn list_invoices(
     State(state): State<AppState>,
     user: AuthUser,
     Query(q): Query<InvoiceQuery>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::list_invoices(state, user, q).await;
-    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
-    let business = match (&scope, q.business_id) {
-        (Some(id), _) => Some(id.clone()),
-        (None, b) => b,
+    let status = q.status.as_deref();
+    let business = match &scope {
+        Some(id) => Some(id.as_str()),
+        None => q.business_id.as_deref(),
     };
 
-    let rows = state.db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
-                    i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
-             FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
-             WHERE (?1 IS NULL OR i.status = ?1)
-               AND (?2 IS NULL OR i.business_id = ?2)
-             ORDER BY i.created_at DESC LIMIT ?3 OFFSET ?4",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![q.status, business, limit, offset], |r| {
-                let amount: i64 = r.get(4)?;
-                let paid: i64 = r.get(9)?;
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "number": r.get::<_, String>(1)?,
-                    "business_id": r.get::<_, String>(2)?,
-                    "business_name": r.get::<_, String>(3)?,
-                    "amount_cents": amount,
-                    "balance_cents": amount - paid,
-                    "currency": r.get::<_, String>(5)?,
-                    "status": r.get::<_, String>(6)?,
-                    "issue_date": r.get::<_, String>(7)?,
-                    "due_date": r.get::<_, String>(8)?,
-                    "paid_cents": paid,
-                    "created_at": r.get::<_, String>(10)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
+    let sql = "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
+                      i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
+               FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
+               WHERE ($1::text IS NULL OR i.status = $1)
+                 AND ($2::text IS NULL OR i.business_id = $2)
+               ORDER BY i.created_at DESC LIMIT $3 OFFSET $4";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 4] =
+        [&status, &business, &limit, &offset];
+    let rows = match &scope {
+        None => pg_of(&state).query(sql, &params).await?,
+        Some(id) => pg_of(&state).tenant_query(id, sql, &params).await?,
+    };
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            let amount: i64 = r.get(4);
+            let paid: i64 = r.get(9);
+            json!({
+                "id": r.get::<_, String>(0),
+                "number": r.get::<_, String>(1),
+                "business_id": r.get::<_, String>(2),
+                "business_name": r.get::<_, String>(3),
+                "amount_cents": amount,
+                "balance_cents": amount - paid,
+                "currency": r.get::<_, String>(5),
+                "status": r.get::<_, String>(6),
+                "issue_date": date(&r, 7),
+                "due_date": date(&r, 8),
+                "paid_cents": paid,
+                "created_at": ts(&r, 10),
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(Json(
         json!({ "invoices": rows, "offset": offset, "limit": limit }),
     ))
@@ -92,87 +132,69 @@ pub async fn get_invoice(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::get_invoice(state, user, id).await;
-    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
+    let business = scope.as_deref();
 
-    let invoice = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
-                    i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
-             FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
-             WHERE i.id = ?1",
-            [&id],
-            |r| {
-                let amount: i64 = r.get(4)?;
-                let paid: i64 = r.get(9)?;
-                Ok((
-                    r.get::<_, String>(2)?,
-                    json!({
-                        "id": r.get::<_, String>(0)?,
-                        "number": r.get::<_, String>(1)?,
-                        "business_id": r.get::<_, String>(2)?,
-                        "business_name": r.get::<_, String>(3)?,
-                        "amount_cents": amount,
-                        "balance_cents": amount - paid,
-                        "currency": r.get::<_, String>(5)?,
-                        "status": r.get::<_, String>(6)?,
-                        "issue_date": r.get::<_, String>(7)?,
-                        "due_date": r.get::<_, String>(8)?,
-                        "paid_cents": paid,
-                        "created_at": r.get::<_, String>(10)?,
-                    }),
-                ))
-            },
-        )
-    });
-    let (business_id, invoice) = match invoice {
-        Ok(v) => v,
-        Err(netcore_api::db::DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
-            return Err(CentralError::Api(ApiError::not_found("invoice not found")))
-        }
-        Err(e) => return Err(CentralError::from(e)),
+    let sql = "SELECT i.id, i.number, i.business_id, b.name, i.amount_cents, i.currency,
+                      i.status, i.issue_date, i.due_date, i.paid_cents, i.created_at
+               FROM platform_invoices i JOIN businesses b ON b.id = i.business_id
+               WHERE i.id = $1 AND ($2::text IS NULL OR i.business_id = $2)";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&id, &business];
+    let fetched = match &scope {
+        None => pg_of(&state).query_opt(sql, &params).await?,
+        Some(biz) => pg_of(&state).tenant_query_opt(biz, sql, &params).await?,
     };
-    if let Some(scope) = scope {
-        if scope != business_id {
-            return Err(CentralError::Api(ApiError::not_found("invoice not found")));
+    let Some(r) = fetched else {
+        return Err(CentralError::Api(ApiError::not_found("invoice not found")));
+    };
+    let amount: i64 = r.get(4);
+    let paid: i64 = r.get(9);
+    let invoice = json!({
+        "id": r.get::<_, String>(0),
+        "number": r.get::<_, String>(1),
+        "business_id": r.get::<_, String>(2),
+        "business_name": r.get::<_, String>(3),
+        "amount_cents": amount,
+        "balance_cents": amount - paid,
+        "currency": r.get::<_, String>(5),
+        "status": r.get::<_, String>(6),
+        "issue_date": date(&r, 7),
+        "due_date": date(&r, 8),
+        "paid_cents": paid,
+        "created_at": ts(&r, 10),
+    });
+
+    let payments_sql =
+        "SELECT id, amount_cents, method, status, gateway, reference, paid_at, receipt_number
+         FROM platform_payments
+         WHERE invoice_id = $1 AND ($2::text IS NULL OR business_id = $2)
+         ORDER BY paid_at";
+    let payment_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&id, &business];
+    let payments = match &scope {
+        None => pg_of(&state).query(payments_sql, &payment_params).await?,
+        Some(biz) => {
+            pg_of(&state)
+                .tenant_query(biz, payments_sql, &payment_params)
+                .await?
         }
     }
-
-    let payments = state.db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT id, amount_cents, method, status, gateway, reference, paid_at, receipt_number
-             FROM platform_payments WHERE invoice_id = ?1 ORDER BY paid_at",
-        )?;
-        let rows = stmt
-            .query_map([&id], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "amount_cents": r.get::<_, i64>(1)?,
-                    "method": r.get::<_, String>(2)?,
-                    "status": r.get::<_, String>(3)?,
-                    "gateway": r.get::<_, Option<String>>(4)?,
-                    "reference": r.get::<_, Option<String>>(5)?,
-                    "paid_at": r.get::<_, String>(6)?,
-                    "receipt_number": r.get::<_, String>(7)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
+    .into_iter()
+    .map(|p| {
+        json!({
+            "id": p.get::<_, String>(0),
+            "amount_cents": p.get::<_, i64>(1),
+            "method": p.get::<_, String>(2),
+            "status": p.get::<_, String>(3),
+            "gateway": p.get::<_, Option<String>>(4),
+            "reference": p.get::<_, Option<String>>(5),
+            "paid_at": ts(&p, 6),
+            "receipt_number": p.get::<_, String>(7),
+        })
+    })
+    .collect::<Vec<_>>();
 
     Ok(Json(json!({ "invoice": invoice, "payments": payments })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct NewInvoice {
-    pub(crate) business_id: String,
-    pub(crate) amount_cents: i64,
-    pub(crate) currency: Option<String>,
-    pub(crate) due_days: Option<i64>,
-    pub(crate) description: Option<String>,
 }
 
 pub async fn create_invoice(
@@ -180,33 +202,21 @@ pub async fn create_invoice(
     user: AuthUser,
     Json(req): Json<NewInvoice>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::create_invoice(state, user, req).await;
-    }
     state.require(&user, Permission::ManageLicenses)?;
-    if state.scope(&user)?.is_some() {
-        return Err(CentralError::Api(ApiError::forbidden(
-            "only platform staff may invoice a business",
-        )));
-    }
+    state.require_platform(&user)?;
     if req.amount_cents <= 0 {
         return Err(CentralError::Api(ApiError::validation(
             "amount must be positive",
         )));
     }
-    let business_status: Option<String> = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT status FROM businesses WHERE id = ?1",
-            [&req.business_id],
-            |r| r.get(0),
+    let Some(business_status) = pg_of(&state)
+        .query_opt(
+            "SELECT status FROM businesses WHERE id = $1",
+            &[&req.business_id],
         )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    })?;
-    let Some(business_status) = business_status else {
+        .await?
+        .map(|r| r.get::<_, String>(0))
+    else {
         return Err(CentralError::Api(ApiError::not_found("business not found")));
     };
     if business_status == "closed" {
@@ -216,81 +226,45 @@ pub async fn create_invoice(
     }
 
     let now = Utc::now();
-    let issue_date = now.date_naive().to_string();
-    let due_date =
-        (now.date_naive() + Duration::days(req.due_days.unwrap_or(14).clamp(0, 365))).to_string();
-    let currency = req.currency.unwrap_or_else(|| "KES".to_string());
+    let issue_date = now.date_naive();
+    let due_date = issue_date + Duration::days(req.due_days.unwrap_or(14).clamp(0, 365));
+    let currency = req.currency.clone().unwrap_or_else(|| "KES".to_string());
     let id = uuid::Uuid::new_v4().to_string();
-    let created = now.to_rfc3339();
-    let year = now.year();
+    let prefix = format!("PCI-{}-", now.year());
 
-    let number = state.db.with_conn(|c| {
-        let tx = c.unchecked_transaction()?;
-        let prefix = format!("PCI-{year}-");
-        let last: Option<String> = tx
-            .query_row(
-                "SELECT number FROM platform_invoices WHERE number LIKE ?1
-                 ORDER BY number DESC LIMIT 1",
-                [format!("{prefix}%")],
-                |r| r.get(0),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        let seq = last
-            .as_deref()
-            .and_then(|n| n.rsplit('-').next())
-            .and_then(|n| n.parse::<i64>().ok())
-            .unwrap_or(0)
-            + 1;
-        let number = format!("{prefix}{seq:05}");
-        tx.execute(
-            "INSERT INTO platform_invoices
-             (id, business_id, number, amount_cents, currency, status, issue_date, due_date, paid_cents, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'issued', ?6, ?7, 0, ?8)",
-            rusqlite::params![
-                id,
-                req.business_id,
-                number,
-                req.amount_cents,
-                currency,
+    let number = pg_of(&state)
+        .write_invoice(
+            &InvoiceWrite {
+                id: &id,
+                business_id: &req.business_id,
+                amount_cents: req.amount_cents,
+                currency: &currency,
                 issue_date,
                 due_date,
-                created
-            ],
-        )?;
-        tx.commit()?;
-        Ok(number)
-    })?;
+            },
+            &prefix,
+        )
+        .await?;
 
-    state.audit(
-        Some(&user),
-        Some(&req.business_id),
-        "invoice.issued",
-        Some(&id),
-        Some(&format!("{number} {} cents {}", req.amount_cents, currency)),
-        None,
-    );
+    state
+        .audit(
+            Some(&user),
+            Some(&req.business_id),
+            "invoice.issued",
+            Some(&id),
+            Some(&format!("{number} {} cents {}", req.amount_cents, currency)),
+            None,
+        )
+        .await;
     Ok(Json(json!({
         "id": id,
         "number": number,
         "status": "issued",
         "amount_cents": req.amount_cents,
         "balance_cents": req.amount_cents,
-        "due_date": due_date,
+        "due_date": due_date.to_string(),
         "description": req.description,
     })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct NewPayment {
-    pub(crate) amount_cents: i64,
-    pub(crate) method: String,
-    pub(crate) reference: Option<String>,
-    pub(crate) idempotency_key: String,
-    pub(crate) note: Option<String>,
 }
 
 /// Record a manually verified payment from an ISP.
@@ -305,9 +279,6 @@ pub async fn record_payment(
     Path(id): Path<String>,
     Json(req): Json<NewPayment>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::record_payment(state, user, id, req).await;
-    }
     state.require(&user, Permission::RecordPayments)?;
     if req.amount_cents <= 0 {
         return Err(CentralError::Api(ApiError::validation(
@@ -329,135 +300,73 @@ pub async fn record_payment(
         )));
     }
 
-    let now = Utc::now().to_rfc3339();
-    // The invoice's owner decides whether this caller may touch it. Checked
-    // before the transaction so a cross-business write cannot slip in.
-    let owner: String = match state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT business_id FROM platform_invoices WHERE id = ?1",
-            [&id],
-            |r| r.get(0),
-        )
-    }) {
-        Ok(v) => v,
-        Err(netcore_api::db::DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
-            return Err(CentralError::Api(ApiError::not_found("invoice not found")))
-        }
-        Err(e) => return Err(CentralError::from(e)),
-    };
-    state.assert_in_scope(&user, &owner)?;
-
+    let scope = state.scope(&user)?;
     let receipt = format!(
         "PCR-{}-{}",
         Utc::now().format("%Y%m%d"),
         &uuid::Uuid::new_v4().to_string()[..8]
     );
-
-    let result = state.db.with_conn(|c| {
-        let tx = c.unchecked_transaction()?;
-
-        // Idempotent replay: the same key returns the original receipt.
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT receipt_number, invoice_id FROM platform_payments WHERE idempotency_key = ?1",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        if let Some((receipt_number, invoice_id)) = existing {
-            if invoice_id != id {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            let (amount, paid): (i64, i64) = tx.query_row(
-                "SELECT amount_cents, paid_cents FROM platform_invoices WHERE id = ?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            tx.commit()?;
-            return Ok((receipt_number, amount - paid, true));
+    let write = PaymentWrite {
+        invoice_id: &id,
+        amount_cents: req.amount_cents,
+        method: &method,
+        reference: req.reference.as_deref(),
+        idempotency_key: &key,
+        receipt: &receipt,
+        now: Utc::now(),
+    };
+    let (outcome, audit_business) = match &scope {
+        None => {
+            let Some(owner) = pg_of(&state)
+                .query_opt(
+                    "SELECT business_id FROM platform_invoices WHERE id = $1",
+                    &[&id],
+                )
+                .await?
+                .map(|r| r.get::<_, String>(0))
+            else {
+                return Err(CentralError::Api(ApiError::not_found("invoice not found")));
+            };
+            state.assert_in_scope(&user, &owner)?;
+            (pg_of(&state).write_payment(&write).await?, owner)
         }
+        Some(biz) => (
+            pg_of(&state).tenant_write_payment(biz, &write).await?,
+            biz.clone(),
+        ),
+    };
 
-        let row: Option<(i64, i64, String, String)> = tx
-            .query_row(
-                "SELECT amount_cents, paid_cents, status, business_id FROM platform_invoices WHERE id = ?1",
-                [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?;
-        let Some((amount, paid, status, business_id)) = row else {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        };
-        if !["issued", "overdue"].contains(&status.as_str()) {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let balance = amount - paid;
-        if req.amount_cents > balance {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        let new_paid = paid + req.amount_cents;
-        let new_status = if new_paid == amount { "paid" } else { status.as_str() };
-
-        tx.execute(
-            "INSERT INTO platform_payments
-             (id, business_id, invoice_id, amount_cents, method, status, gateway, reference,
-              idempotency_key, paid_at, receipt_number, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'confirmed', 'manual', ?6, ?7, ?8, ?9, ?8)",
-            rusqlite::params![
-                uuid::Uuid::new_v4().to_string(),
-                business_id,
-                id,
-                req.amount_cents,
-                method,
-                req.reference,
-                key,
-                now,
-                receipt
-            ],
-        )?;
-        tx.execute(
-            "UPDATE platform_invoices SET paid_cents = ?1, status = ?2 WHERE id = ?3",
-            rusqlite::params![new_paid, new_status, id],
-        )?;
-        tx.commit()?;
-        Ok::<_, rusqlite::Error>((receipt.clone(), amount - new_paid, false))
-    });
-
-    match result {
-        Ok((receipt_number, balance, replayed)) => {
-            if !replayed {
-                state.audit(
+    match outcome {
+        PaymentOutcome::Recorded { receipt, balance } => {
+            state
+                .audit(
                     Some(&user),
-                    None,
+                    Some(&audit_business),
                     "invoice.payment_recorded",
                     Some(&id),
-                    Some(&format!("{receipt_number} {} cents", req.amount_cents)),
+                    Some(&format!("{receipt} {} cents", req.amount_cents)),
                     None,
-                );
-            }
+                )
+                .await;
             Ok(Json(json!({
-                "receipt_number": receipt_number,
+                "receipt_number": receipt,
                 "balance_cents": balance,
-                "replayed": replayed,
+                "replayed": false,
                 "note": req.note,
             })))
         }
-        Err(netcore_api::db::DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => Err(
-            CentralError::Api(ApiError::not_found("invoice not found")),
-        ),
-        Err(netcore_api::db::DbError::Sqlite(rusqlite::Error::InvalidQuery)) => Err(
-            CentralError::Api(ApiError::conflict(
-                "payment rejected: invoice not open, amount exceeds the balance, or the idempotency key belongs to another invoice",
-            )),
-        ),
-        Err(e) => Err(CentralError::from(e)),
+        PaymentOutcome::Replayed { receipt, balance } => Ok(Json(json!({
+            "receipt_number": receipt,
+            "balance_cents": balance,
+            "replayed": true,
+            "note": req.note,
+        }))),
+        PaymentOutcome::NotFound => Err(CentralError::Api(ApiError::not_found(
+            "invoice not found",
+        ))),
+        PaymentOutcome::Rejected => Err(CentralError::Api(ApiError::conflict(
+            "payment rejected: invoice not open, amount exceeds the balance, or the idempotency key belongs to another invoice",
+        ))),
     }
 }
 
@@ -466,50 +375,20 @@ pub async fn void_invoice(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::void_invoice(state, user, id).await;
-    }
     state.require(&user, Permission::ManageLicenses)?;
-    if state.scope(&user)?.is_some() {
-        return Err(CentralError::Api(ApiError::forbidden(
-            "only platform staff may void a platform invoice",
-        )));
-    }
-    let paid: Option<i64> = state.db.with_conn(|c| {
-        c.query_row(
-            "SELECT paid_cents FROM platform_invoices WHERE id = ?1",
-            [&id],
-            |r| r.get(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    })?;
-    let Some(paid) = paid else {
-        return Err(CentralError::Api(ApiError::not_found("invoice not found")));
-    };
-    if paid > 0 {
-        return Err(CentralError::Api(ApiError::conflict(
+    state.require_platform(&user)?;
+    match pg_of(&state).void_invoice(&id).await? {
+        VoidOutcome::Voided => {
+            state
+                .audit(Some(&user), None, "invoice.voided", Some(&id), None, None)
+                .await;
+            Ok(Json(json!({ "ok": true, "status": "void" })))
+        }
+        VoidOutcome::Paid => Err(CentralError::Api(ApiError::conflict(
             "an invoice with payments cannot be voided",
-        )));
+        ))),
+        VoidOutcome::NotFound => Err(CentralError::Api(ApiError::not_found("invoice not found"))),
     }
-    state.db.with_conn(|c| {
-        c.execute(
-            "UPDATE platform_invoices SET status = 'void' WHERE id = ?1",
-            [&id],
-        )
-    })?;
-    state.audit(Some(&user), None, "invoice.voided", Some(&id), None, None);
-    Ok(Json(json!({ "ok": true, "status": "void" })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PaymentQuery {
-    pub(crate) business_id: Option<String>,
-    #[serde(flatten)]
-    pub(crate) page: Page,
 }
 
 pub async fn list_payments(
@@ -517,45 +396,43 @@ pub async fn list_payments(
     user: AuthUser,
     Query(q): Query<PaymentQuery>,
 ) -> Result<Json<Value>, CentralError> {
-    if state.pg.is_some() {
-        return super::billing_pg::list_payments(state, user, q).await;
-    }
     state.require(&user, Permission::ViewBilling)?;
     let scope = state.scope(&user)?;
     let (offset, limit) = q.page.bounded();
-    let business = match (&scope, q.business_id) {
-        (Some(id), _) => Some(id.clone()),
-        (None, b) => b,
+    let business = match &scope {
+        Some(id) => Some(id.as_str()),
+        None => q.business_id.as_deref(),
     };
 
-    let rows = state.db.with_conn(|c| {
-        let mut stmt = c.prepare(
-            "SELECT p.id, p.business_id, b.name, p.invoice_id, i.number, p.amount_cents,
-                    p.method, p.reference, p.paid_at, p.receipt_number
-             FROM platform_payments p
-             JOIN businesses b ON b.id = p.business_id
-             JOIN platform_invoices i ON i.id = p.invoice_id
-             WHERE (?1 IS NULL OR p.business_id = ?1)
-             ORDER BY p.paid_at DESC LIMIT ?2 OFFSET ?3",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![business, limit, offset], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "business_id": r.get::<_, String>(1)?,
-                    "business_name": r.get::<_, String>(2)?,
-                    "invoice_id": r.get::<_, String>(3)?,
-                    "invoice_number": r.get::<_, String>(4)?,
-                    "amount_cents": r.get::<_, i64>(5)?,
-                    "method": r.get::<_, String>(6)?,
-                    "reference": r.get::<_, Option<String>>(7)?,
-                    "paid_at": r.get::<_, String>(8)?,
-                    "receipt_number": r.get::<_, String>(9)?,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
+    let sql = "SELECT p.id, p.business_id, b.name, p.invoice_id, i.number, p.amount_cents,
+                      p.method, p.reference, p.paid_at, p.receipt_number
+               FROM platform_payments p
+               JOIN businesses b ON b.id = p.business_id
+               JOIN platform_invoices i ON i.id = p.invoice_id
+               WHERE ($1::text IS NULL OR p.business_id = $1)
+               ORDER BY p.paid_at DESC LIMIT $2 OFFSET $3";
+    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 3] = [&business, &limit, &offset];
+    let rows = match &scope {
+        None => pg_of(&state).query(sql, &params).await?,
+        Some(id) => pg_of(&state).tenant_query(id, sql, &params).await?,
+    };
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<_, String>(0),
+                "business_id": r.get::<_, String>(1),
+                "business_name": r.get::<_, String>(2),
+                "invoice_id": r.get::<_, String>(3),
+                "invoice_number": r.get::<_, String>(4),
+                "amount_cents": r.get::<_, i64>(5),
+                "method": r.get::<_, String>(6),
+                "reference": r.get::<_, Option<String>>(7),
+                "paid_at": ts(&r, 8),
+                "receipt_number": r.get::<_, String>(9),
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(Json(
         json!({ "payments": rows, "offset": offset, "limit": limit }),
     ))

@@ -5,8 +5,8 @@
 # assertion suite. The suite rolls itself back; the cluster is deleted at the
 # end unless -KeepData is set.
 #
-# This proves the database layer only. netcore-central 1.0.0 still speaks
-# SQLite; see DEVELOPMENT-STATUS.md.
+# This proves the database layer only. netcore-central serves its whole API
+# on PostgreSQL since phase 7; see DEVELOPMENT-STATUS.md.
 #
 # Usage:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rls.ps1 `

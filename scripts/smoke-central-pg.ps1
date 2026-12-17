@@ -1,11 +1,12 @@
-# NetCore Central on PostgreSQL — phases 2-5 gate (Windows PowerShell).
+# NetCore Central on PostgreSQL — full gate (Windows PowerShell).
 #
-# Covers authentication and user management, the platform routes (businesses,
-# routers, audit, support tickets, settings, dashboard), licensing plus
-# billing (plans, licences, public key, invoices, manual payments, idempotency,
-# overpayment, void), and the tenant path: a business session runs as
-# netcore_app under row-level security, reads and pays only its own invoices,
-# and is refused platform writes.
+# Central runs only on PostgreSQL. This covers authentication and user
+# management, the platform routes (businesses, routers, audit, support
+# tickets, settings, dashboard), licensing plus billing (plans, licences,
+# public key, invoices, manual payments, idempotency, overpayment, void), and
+# the tenant path: a business session runs as netcore_app under row-level
+# security, reads and pays only its own invoices, and is refused platform
+# writes.
 #
 # Creates a throwaway PostgreSQL cluster with the official binaries (the same
 # ones test-postgres-rls.ps1 uses), applies the schema and bootstrap, starts
@@ -83,6 +84,22 @@ function Invoke-Native {
     $ErrorActionPreference = "Continue"
     $out = & $Exe @Arguments 2>&1 | Out-String
     return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+}
+
+# npm and Vite write progress and teardown noise to stderr. Under this
+# script's Stop preference, Windows PowerShell 5.1 turns a redirected native
+# stderr line into a terminating error, so the exit code is the only judge.
+function Invoke-Npm {
+    param([string]$NodeDir, [string]$WorkDir, [string[]]$Arguments)
+    Push-Location $WorkDir
+    try {
+        $ErrorActionPreference = "Continue"
+        $out = & (Join-Path $NodeDir "npm.cmd") @Arguments 2>&1 | Out-String
+        return [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
+    }
+    finally {
+        Pop-Location
+    }
 }
 
 # `pg_ctl start` is different: the postmaster inherits the pipe and keeps it
@@ -641,15 +658,10 @@ try {
         $env:NETCORE_CENTRAL_MIGRATE = "0"
         $env:NETCORE_CENTRAL_EXE = $CentralExe
         $env:PATH = "$node;$env:PATH"
-        Push-Location (Join-Path $repo "web")
-        try {
-            $e2eOut = & (Join-Path $node "npm.cmd") run e2e:central 2>&1 | Out-String
-            $e2eCode = $LASTEXITCODE
-        }
-        finally {
-            Pop-Location
-        }
-        if ($e2eCode -ne 0) { throw "e2e:central failed (exit $e2eCode):`n$e2eOut" }
+        $webDir = Join-Path $repo "web"
+        $e2e = Invoke-Npm -NodeDir $node -WorkDir $webDir -Arguments @("run", "e2e:central")
+        $e2eOut = $e2e.Output
+        if ($e2e.Code -ne 0) { throw "e2e:central failed (exit $($e2e.Code)):`n$e2eOut" }
         ($e2eOut -split "`n" | Select-Object -Last 5) | ForEach-Object { $_.TrimEnd() }
         "browser gate            ok  e2e:central passed against postgres"
 
@@ -670,15 +682,9 @@ try {
 
             $env:NETCORE_CENTRAL_DATABASE_URL = "postgres://${pgUser}:${pgPassword}@127.0.0.1:$PgPort/$paidDb"
             $env:NETCORE_AGENT_EXE = (Resolve-Path $AgentExe).Path
-            Push-Location (Join-Path $repo "web")
-            try {
-                $paidOut = & (Join-Path $node "npm.cmd") run e2e:paid 2>&1 | Out-String
-                $paidCode = $LASTEXITCODE
-            }
-            finally {
-                Pop-Location
-            }
-            if ($paidCode -ne 0) { throw "e2e:paid failed (exit $paidCode):`n$paidOut" }
+            $paidRun = Invoke-Npm -NodeDir $node -WorkDir $webDir -Arguments @("run", "e2e:paid")
+            $paidOut = $paidRun.Output
+            if ($paidRun.Code -ne 0) { throw "e2e:paid failed (exit $($paidRun.Code)):`n$paidOut" }
             ($paidOut -split "`n" | Select-Object -Last 5) | ForEach-Object { $_.TrimEnd() }
             "paid browser gate       ok  e2e:paid passed with central on postgres"
         }

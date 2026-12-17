@@ -1,6 +1,6 @@
 # Development status
 
-Last updated: 2026-12-16. This file is the honest ledger. If something is
+Last updated: 2026-12-17. This file is the honest ledger. If something is
 not built, tested, or booted, it says so.
 
 ## Verified working
@@ -12,7 +12,7 @@ not built, tested, or booted, it says so.
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
-| Central HTTP smoke | `scripts/smoke-central.ps1` against the built binary and a throwaway SQLite file: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature. Also proves the public-key shape (ed25519, 64 hex), business detail returns `licence=professional subscriptions=1`, dashboard totals (`mrr=250000 outstanding=4000`), a settings write/read round-trip, a support ticket body read and resolution, and a cross-tenant ticket read refused 404 |
+| Central gate on PostgreSQL | `scripts/smoke-central-pg.ps1` against the built binary on a throwaway PostgreSQL 18.1 cluster: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature. Also proves the public-key shape (ed25519, 64 hex), business detail returns `licence=professional subscriptions=1`, dashboard totals (`mrr=250000 outstanding=4000`), a settings write/read round-trip, a support ticket body read and resolution, and a cross-tenant ticket read refused 404 |
 | End-to-end licence chain | `scripts/smoke-e2e.ps1`: Central signs a Professional licence, the agent starts with `NETCORE_LICENSE_FILE` and `NETCORE_LICENSE_PUBKEY`, verifies the signature offline, and reports edition `professional` with 13 modules. No online check. |
 | CLI against a live agent | Same script: login via `--password-stdin`, `license`, `status`, `interfaces`, `customers add`, `customers`, `invoices`, `pay` (balance 4000 after 1000 on a 5000 invoice), and a 5,382-byte redacted encrypted backup |
 | Paid module unlocked by licence | Same script: a hotspot user is created under the signed licence, the exact operation the Community smoke sees refused with 403 |
@@ -24,10 +24,10 @@ not built, tested, or booted, it says so.
 | Paid console regression suite | `web/e2e/paid-console.spec.ts` runs under Playwright against `web/e2e/stack.mjs`, which starts the real Central and agent binaries, has Central sign a Professional licence, has the agent verify it offline, and seeds one customer. The suite logs in, creates a PPPoE package, issues a manual invoice and pays it, attaches the package to the customer, invoices the subscription, pays that invoice and confirms the subscription becomes active, reloads to prove the figures come from the agent, checks the System licence and enabled modules, and fails on any console error. Local runs pass in 30-50s; ports 8080, 19092 and 4173 are closed and no node process remains afterwards |
 | nginx console path | nginx 1.30.9 for Windows, config mirroring `openwrt/overlay/etc/nginx/nginx.conf`: `nginx -t` valid, index and deep path `/some/deep/path` both 200 HTML, hashed JS served with `Cache-Control: max-age=2592000, public, immutable` and a 30-day expiry, JS gzip-encoded, unauthenticated `/api/v1/system/status` 401 through the proxy. Browser login on port 8088 succeeded, the WebSocket upgrade worked and the live sample time advanced; zero console errors |
 | Console builds | `npm run typecheck` and `npm run build` green: 63 modules, two HTML entries (`index.html`, `central.html`), `main` 45.96 kB, `central` 57.72 kB, shared vendor 172.14 kB, CSS 16.93 kB (gzip 11.64 / 14.34 / 56.23 / 4.14 kB) |
-| Auth seam for the Postgres port | `netcore_api::auth::AuthStore` asks for a session row and a user row (`SessionRecord` / `UserRecord`, booleans already converted) instead of handing out `&Db`; the methods are async because a network database cannot block the request thread. `authenticate()` and the `AuthUser` extractor contain no SQL. Five unit tests drive the extractor with a fake store: live session accepted, revoked 401, expired 401, disabled 403, and a changed stored role applied immediately over the token. The agent implements the trait against SQLite; Central dispatches to SQLite or PostgreSQL from the same extractor |
-| Central PostgreSQL backend, phases 1–5 | `NETCORE_CENTRAL_DATABASE_URL` switches `netcore-central` to PostgreSQL; absent keeps SQLite. An unreachable URL fails startup, never falls back. `/healthz` reports `database: postgres` or `sqlite`. Login, logout, `me`, password change, user list/create/patch and audit writes run on PostgreSQL through `pg.rs` and `routes/auth_pg.rs`. `routes/platform_pg.rs` serves businesses (create/list/detail/patch/status), routers, audit, support tickets, settings and dashboard. `routes/licensing_pg.rs` serves plans, licences (issue/list/detail/revoke), the public key and releases; `routes/billing_pg.rs` serves invoices (issue/list/detail/void) and payments (record/list), with idempotent replay, overpayment 409 and gateway 422. Every route is registered on both backends and each handler dispatches on `state.pg` before touching SQLite. Licence writes and payment writes are one transaction each; invoice numbers allocate under `pg_advisory_xact_lock`. Schema application is opt-in (`NETCORE_CENTRAL_MIGRATE=1`) so a runtime account does not need DDL rights |
+| Auth seam for the Postgres port | `netcore_api::auth::AuthStore` asks for a session row and a user row (`SessionRecord` / `UserRecord`, booleans already converted) instead of handing out `&Db`; the methods are async because a network database cannot block the request thread. `authenticate()` and the `AuthUser` extractor contain no SQL. Five unit tests drive the extractor with a fake store: live session accepted, revoked 401, expired 401, disabled 403, and a changed stored role applied immediately over the token. The agent implements the trait against SQLite; Central implements it over `PgDb` |
+| Central PostgreSQL backend, phases 1–7 | `netcore-central` runs only on PostgreSQL. `NETCORE_CENTRAL_DATABASE_URL` is required; absent, malformed or unreachable fails startup and never falls back. `/healthz` reports `database: postgres`. `database/migrations/central/0001_init.sql` are deleted; `netcore-api`'s SQLite wrapper is gated behind the `sqlite` feature enabled only by the agent, so `cargo tree -p netcore-central` does not name `rusqlite`. `routes/auth.rs`, `platform.rs`, `billing.rs` and `licensing.rs` are the single set of handlers over `pg.rs`. Login, logout, `me`, password change, user management and audit writes run on PostgreSQL; platform routes serve businesses, routers, audit, support tickets, settings and dashboard; licensing serves plans, licences, the public key and releases; billing serves invoices and payments with idempotent replay, overpayment 409 and gateway 422. Licence and payment writes are one transaction each; invoice numbers allocate under `pg_advisory_xact_lock`. Schema application is opt-in (`NETCORE_CENTRAL_MIGRATE=1`) so a runtime account does not need DDL rights. `scripts/smoke-central.ps1` and the old SQLite smoke are deleted; `scripts/smoke-e2e.ps1` now starts its own throwaway PostgreSQL cluster with `NETCORE_CENTRAL_MIGRATE=0` |
 | Central tenant connection and browser gates | `PgDb` holds a second connection that switches to `netcore_app` and verifies `current_user` at startup; a failure means startup fails, not a downgrade. Every business-scoped query opens a transaction, runs `set_config('netcore.business_id', $1, true)` from the authenticated session, executes and commits. Business sessions now read their own dashboard, business, routers, tickets, settings, audit, invoices, users and payments, pay their own invoice, and create or patch users in their own business through the tenant transaction; a request that names another business is forced back to the caller's tenant. Platform-only handlers answer 403. `scripts/smoke-central-pg.ps1` on PostgreSQL 18.1 proves the full surface: auth and users, businesses, routers, tickets, settings, plans, invoice `PCI-2026-00001`, balance 4000 after a 1000 payment, replay returning the original receipt, overpayment 409, `mpesa_stk` 422, unpaid void, a 64-byte licence signature, public key 64 hex, business detail with one professional licence and one subscription, `mrr=250000 outstanding=6500`, a tenant payment leaving balance 2500 with scoped lists, a business-created user forced into its own tenant, cross-tenant 404s, platform-write 403s, and a direct psql RLS proof (bare `netcore_app` 0 invoices; scoped 3 invoices / 1 business / 2 users). `e2e:central` and `e2e:paid` both pass with Central on PostgreSQL (`.ps1 -Playwright -Paid`), zero console errors |
-| Central defect fixed: ticket scope assertion | `scripts/smoke-central.ps1` read `$ticket.id` before creating the ticket, so the cross-tenant ticket check requested an empty id and passed for the wrong reason. The ticket is now created before the check, and the 404 is against a real ticket id |
+| Phase 7 gate (SQLite removed from Central) | After the deletion and the `netcore-api` `sqlite` feature gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` 66 passed (42 core, 15 api, 5 agent, 4 central), `cargo tree -p netcore-central` does not mention `rusqlite`, and Central was built alone so its binary links no SQLite. `scripts/smoke-central-pg.ps1 -Playwright -Paid` green on PostgreSQL 18.1: full HTTP surface with the direct psql RLS proof, `e2e:central` 1 passed, `e2e:paid` 1 passed. `scripts/smoke-e2e.ps1` green on its own throwaway cluster: Central reports `database=postgres`, licence verified offline, CLI payment and backup, hotspot created under the paid licence. Harness fix: `smoke-central-pg.ps1` invokes npm through a helper so a native stderr line cannot abort the gate under the Stop preference; only the exit code is judged |
 | Central platform console | `web/central.html` is a second Vite entry over the same design system: sign-in (Central address, username, password), Overview, Businesses, BusinessDetail, Plans, Licences, Billing, Payments, Routers, Support, Users, Audit, Settings. `npm run e2e:central` runs Playwright against the real `netcore-central` binary (ports 19094/4174) and the built console. It signs in through the form, onboards a business, creates a Professional plan, issues and downloads a signed licence (asserts a 128-hex signature and the offline claims), invoices Ksh 5,000, records a manual payment to zero balance, reads and resolves a support ticket body, creates a business admin, reloads to prove a setting persisted, and finds `license.issued` and `invoice.payment_recorded` in the audit log. Zero console errors; local run 2.0m |
 | Central defect fixed: issue response shape | `POST /licenses` returned only `{id, claims, signature}` while `GET /licenses/:id` returns the full row. The console set that object as the selected licence and rendered `<Badge value={selected.status}>`; `undefined.replace` threw during render and React unmounted the whole page. The endpoint now returns the same shape as the GET, and `Badge` returns nothing for an absent value instead of crashing. Caught by the Central browser suite (blank screenshot, trace page error `Cannot read properties of undefined (reading 'replace')`) |
 | Central defect fixed: business detail 500 | `GET /businesses/:id` selected `edition` from `licenses` instead of joining `subscription_plans`, producing `no such column: edition`. Now joins and returns licence, subscriptions and routers |
@@ -46,14 +46,19 @@ not built, tested, or booted, it says so.
   taken from a real router has not been done.
 - Linux system adapter: compiled, never executed. Only the mock adapter has
   served requests on this host.
-- PostgreSQL CI job: `.github/workflows/ci.yml` has a `postgres` job that
-  applies the schema and runs the RLS suite against a `postgres:18` service.
-  It has not executed on a runner yet; the local Windows run is the evidence
+- PostgreSQL CI jobs: `.github/workflows/ci.yml` has a `postgres` job that
+  applies the schema and runs the RLS suite against a `postgres:18` service,
+  and a `console` job that provisions a `postgres:18` service, creates a
+  separate database per Playwright suite with the schema and role bootstrap,
+  and runs both browser suites with `NETCORE_CENTRAL_DATABASE_URL`. Neither
+  job has executed on a runner yet; the local Windows runs are the evidence
   above.
-- Console CI job: the `console` job builds the services and runs both
-  Playwright suites (router console and Central platform console) on Ubuntu.
-  It has not executed on a runner; the local Windows runs are the evidence
-  above.
+- Central in production conditions: the transport is `NoTls`, each role holds
+  one mutex-guarded connection rather than a pool, the login lookup still uses
+  the `BYPASSRLS` connection (not yet a `SECURITY DEFINER` function), and
+  self-service routes resolve the session on the platform connection because
+  the tenant is not known until the token is read. The claim stops there; see
+  `docs/CENTRAL-POSTGRES-PORT.md`.
 - nginx on OpenWrt: the shipped directives were executed on nginx 1.30.9 for
   Windows with the same locations and proxy rules. The OpenWrt package build,
   `user nobody nogroup`, and the `/www/netcore` installation path have not
@@ -65,18 +70,11 @@ not built, tested, or booted, it says so.
   workflow are written; neither has run.
 - Windows manager (Tauri): source not yet written; the local installer build
   is blocked on the host (see below).
-- `netcore-central` runs its whole API on PostgreSQL when
-  `NETCORE_CENTRAL_DATABASE_URL` is set. Platform staff use the `BYPASSRLS`
-  connection; business sessions use the `netcore_app` connection under
-  row-level security, and both browser suites pass against it. SQLite remains
-  the default for local runs and still serves the whole product; removing it
-  from Central is phase 7, a repository decision that has not been taken. The
-  claim stops before TLS, pooling and CI: see the open items in
-  `docs/CENTRAL-POSTGRES-PORT.md`.
 - Database transport: `NoTls` only. There is no verified TLS path to
   PostgreSQL.
 - Connection pooling: one mutex-guarded connection per role, not a pool.
-- CI: the `postgres:18` and `console` jobs are written but have never run.
+- CI: the `postgres:18` and `console` jobs are written but have never run on a
+  runner.
 - Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
@@ -120,17 +118,14 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Decide phase 7: drop SQLite from `netcore-central` or keep it as the local
-   default. The tenant path and both browser suites are green on PostgreSQL;
-   the duplication now costs every fix twice.
-2. Harden the login path: a `SECURITY DEFINER` lookup that removes
+1. Harden the login path: a `SECURITY DEFINER` lookup that removes
    `BYPASSRLS` from authentication, with its own migration and RLS test.
-3. Add database TLS and a connection pool per role. Both are named limits of
+2. Add database TLS and a connection pool per role. Both are named limits of
    the current Postgres claim, not silently pending work.
+3. Run the `postgres` and `console` CI jobs (RLS plus both Playwright suites)
+   on a Linux runner and record the first green result. No remote is
+   configured here, so the jobs are written and not yet executed.
 4. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
 5. Write the Tauri Windows manager source. Building the installer stays
    blocked on this host (no MSVC/WebView2, no elevation).
-6. Run the `console` CI job (both Playwright suites) on a Linux runner and
-   record its first green result. No remote is configured here, so the job is
-   written and not yet executed.

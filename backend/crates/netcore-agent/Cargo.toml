@@ -8,7 +8,7 @@ description = "NetCore OS router API and local ISP platform"
 
 [dependencies]
 netcore-core = { path = "../netcore-core" }
-netcore-api = { path = "../netcore-api" }
+netcore-api = { path = "../netcore-api", features = ["sqlite"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

@@ -7,8 +7,11 @@
 // Nothing is mocked. The browser talks to the agent over the same /api proxy
 // the router image uses. Required environment:
 //
-//   NETCORE_CENTRAL_EXE   path to netcore-central(.exe)
-//   NETCORE_AGENT_EXE     path to netcore-agent(.exe)
+//   NETCORE_CENTRAL_EXE          path to netcore-central(.exe)
+//   NETCORE_AGENT_EXE            path to netcore-agent(.exe)
+//   NETCORE_CENTRAL_DATABASE_URL postgres:// URL for an empty, migrated
+//                                Central database (the agent keeps its own
+//                                SQLite file in the harness directory)
 //
 // Optional:
 //   NETCORE_E2E_CENTRAL_PORT  default 19092
@@ -30,6 +33,13 @@ const agentExe = process.env.NETCORE_AGENT_EXE;
 if (!centralExe || !agentExe) {
   console.error(
     "[stack] NETCORE_CENTRAL_EXE and NETCORE_AGENT_EXE must point at built binaries",
+  );
+  process.exit(1);
+}
+const centralDbUrl = process.env.NETCORE_CENTRAL_DATABASE_URL;
+if (!centralDbUrl) {
+  console.error(
+    "[stack] NETCORE_CENTRAL_DATABASE_URL must point at an empty PostgreSQL database with the Central schema applied",
   );
   process.exit(1);
 }
@@ -173,8 +183,7 @@ async function main() {
     {
       NETCORE_DEV: "1",
       NETCORE_BIND: `127.0.0.1:${centralPort}`,
-      NETCORE_DATA_DIR: centralDir,
-      NETCORE_DB: path.join(centralDir, "central.db"),
+      NETCORE_CENTRAL_DATABASE_URL: centralDbUrl,
       NETCORE_TOKEN_SECRET: tokenSecret,
       NETCORE_CENTRAL_ADMIN_PASSWORD: ownerPassword,
       NETCORE_LICENSE_SIGNING_KEY: signingKey,
