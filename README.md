@@ -56,8 +56,11 @@ SQLite), `smoke-central-pg.ps1` (Central on a throwaway PostgreSQL cluster:
 platform billing and tenant isolation, with `-Playwright -Paid` for both
 browser suites), and `smoke-e2e.ps1` (Central signs a licence, the agent
 verifies it offline, paid modules unlock, and the CLI operates the router; it
-also starts a throwaway PostgreSQL cluster). Each uses throwaway directories
-and process-scoped PowerShell flags.
+also starts a throwaway PostgreSQL cluster). Two database tests use throwaway
+clusters too: `test-postgres-rls.ps1` (schema, role bootstrap and the RLS and
+definer-function suites) and `test-central-tls-pool.ps1` (verified TLS,
+per-role connection pools and their startup refusals, with `NETCORE_DEV`
+unset). Each uses throwaway directories and process-scoped PowerShell flags.
 
 On Windows without elevation, the Rust backend, CLI and console can be built
 and tested; the OS image cannot. See `ENVIRONMENT-REPORT.md` and

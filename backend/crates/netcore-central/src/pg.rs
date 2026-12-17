@@ -1,24 +1,39 @@
 //! PostgreSQL backend for NetCore Central.
 //!
-//! Connection, schema application, owner seeding, authentication, users,
-//! platform operations, plans, licences and billing. The service holds two
-//! connections. The platform connection logs in as the `BYPASSRLS` role and
-//! serves platform staff operations. Authentication runs on the tenant
-//! connection as `netcore_app` through narrow `SECURITY DEFINER` functions
-//! owned by `netcore_auth`: a session must be resolved before its tenant is
-//! known, and an unscoped `netcore_app` sees zero rows in `users` and
-//! `sessions`. Every business-scoped query runs inside a transaction that
-//! sets `netcore.business_id` first. The setting is transaction-local, so it
-//! cannot leak into the next request on the shared connection.
+//! Connection pools, TLS, schema application, owner seeding, authentication,
+//! users, platform operations, plans, licences and billing. The service holds
+//! two `deadpool-postgres` pools. The platform pool logs in as the `BYPASSRLS`
+//! role and serves platform staff operations. The tenant pool runs as
+//! `netcore_app`, the role row-level security is written for: a dedicated
+//! `NETCORE_CENTRAL_APP_DATABASE_URL` logs in as that role directly, otherwise
+//! every pooled connection is switched with `SET ROLE netcore_app` before it
+//! reaches a request. Authentication runs on the tenant pool through narrow
+//! `SECURITY DEFINER` functions owned by `netcore_auth`: a session must be
+//! resolved before its tenant is known, and an unscoped `netcore_app` sees
+//! zero rows in `users` and `sessions`. Every business-scoped query runs inside
+//! a transaction that sets `netcore.business_id` first. The setting is
+//! transaction-local, so it cannot leak into the next request on a pooled
+//! connection.
+//!
+//! Transport is rustls. `sslmode` in the URL decides whether TLS is used
+//! (`prefer`, the default, uses verified TLS when the server offers it and
+//! plaintext only when it does not; `require` refuses plaintext). Server
+//! certificates are verified against the bundled Mozilla roots plus any PEM
+//! roots named by `NETCORE_CENTRAL_DATABASE_CA`. There is no unverified mode.
 
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
-use tokio::sync::Mutex;
+use deadpool_postgres::{Manager, ManagerConfig, Pool, PoolError, Runtime};
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, NoTls, Row};
+use tokio_postgres::{Client as PgClient, Row};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::CentralError;
+
+type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub const PG_SCHEMA: &str =
     include_str!("../../../../database/migrations/central/0001_init.postgres.sql");
@@ -43,12 +58,26 @@ const AUTH_FUNCTIONS: [&str; 8] = [
 /// after this many attempts fails startup; there is no silent fallback.
 const CONNECT_ATTEMPTS: u32 = 10;
 
+/// Runtime database settings read from the environment in `main.rs`.
+#[derive(Clone, Debug)]
+pub struct PgSettings {
+    /// Maximum connections per pool (platform and tenant each get this many).
+    pub pool_size: usize,
+    /// How long a caller waits for a free connection before the request fails.
+    pub acquire_timeout: Duration,
+    /// Optional PEM file with additional trusted server certificate roots.
+    pub ca_file: Option<PathBuf>,
+    /// Production (`NETCORE_DEV` unset): both URLs must request TLS
+    /// (`sslmode=require`). Development may use `prefer`/`disable` on loopback.
+    pub require_tls: bool,
+}
+
 #[derive(Clone)]
 pub struct PgDb {
     /// Platform staff operations. Logs in as the `BYPASSRLS` role.
-    client: Arc<Mutex<Client>>,
+    platform: Pool,
     /// Tenant operations. Runs as `netcore_app`; row-level security applies.
-    tenant: Arc<Mutex<Client>>,
+    tenant: Pool,
 }
 
 pub struct LoginRow {
@@ -70,23 +99,76 @@ pub struct UserRow {
 }
 
 impl PgDb {
-    /// Open the platform connection and the tenant connection. When
-    /// `app_url` is absent the tenant connection reuses `url` and switches to
+    /// Build the platform pool and the tenant pool. When `app_url` is absent
+    /// the tenant pool reuses `url` and each pooled connection switches to
     /// `netcore_app`; that requires a role grant, never a shared superuser.
-    /// A failed tenant connection fails startup: serving business sessions on
-    /// the BYPASSRLS connection is the one thing this service must not do.
-    pub async fn connect(url: &str, app_url: Option<&str>) -> Result<Self, CentralError> {
-        let client = connect_client(url).await?;
-        let tenant = connect_client(app_url.unwrap_or(url)).await?;
-        tenant
-            .batch_execute("SET ROLE netcore_app")
-            .await
-            .map_err(|e| {
+    /// Startup fails unless both pools hand out a live connection, the tenant
+    /// connection resolves to `netcore_app`, and all eight definer functions
+    /// are executable. There is no fallback role.
+    pub async fn connect(
+        url: &str,
+        app_url: Option<&str>,
+        settings: &PgSettings,
+    ) -> Result<Self, CentralError> {
+        if settings.pool_size == 0 {
+            return Err(CentralError::Config(
+                "NETCORE_CENTRAL_DB_POOL_SIZE must be at least 1".into(),
+            ));
+        }
+        let tls = make_tls(settings.ca_file.as_deref())?;
+        let platform_config = parse_url(url, "NETCORE_CENTRAL_DATABASE_URL")?;
+        let (tenant_config, tenant_name, switch_role) = match app_url {
+            Some(app) => (
+                parse_url(app, "NETCORE_CENTRAL_APP_DATABASE_URL")?,
+                "NETCORE_CENTRAL_APP_DATABASE_URL",
+                false,
+            ),
+            None => (
+                platform_config.clone(),
+                "NETCORE_CENTRAL_DATABASE_URL",
+                true,
+            ),
+        };
+        if settings.require_tls {
+            require_ssl(&platform_config, "NETCORE_CENTRAL_DATABASE_URL")?;
+            if app_url.is_some() {
+                require_ssl(&tenant_config, tenant_name)?;
+            }
+        }
+        let platform = build_pool(platform_config, tls.clone(), false, settings)?;
+        let tenant = build_pool(tenant_config, tls, switch_role, settings)?;
+        let db = Self { platform, tenant };
+
+        // Both pools must hand out a live connection at startup. The retry
+        // loop tolerates a database that is still starting; once the attempts
+        // are spent, startup fails and nothing falls back.
+        drop(wait_for_pool(&db.platform).await.map_err(|e| {
+            CentralError::Config(format!(
+                "postgres connection failed: {}",
+                pool_error_text(&e)
+            ))
+        })?);
+        let tenant_client = wait_for_pool(&db.tenant).await.map_err(|e| {
+            let role_hint = matches!(
+                &e,
+                PoolError::Backend(pg)
+                    if switch_role
+                        && pg.as_db_error().is_some_and(|d| {
+                            d.code()
+                                == &tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+                        })
+            );
+            let detail = pool_error_text(&e);
+            if role_hint {
                 CentralError::Config(format!(
-                    "tenant role unavailable: {e}; grant netcore_app to the service role or set NETCORE_CENTRAL_APP_DATABASE_URL to a netcore_app login"
+                    "tenant role unavailable: {detail}; grant netcore_app to the service \
+                     role or set NETCORE_CENTRAL_APP_DATABASE_URL to a netcore_app login"
                 ))
-            })?;
-        let current: String = tenant
+            } else {
+                CentralError::Config(format!("tenant connection failed: {detail}"))
+            }
+        })?;
+        let current: String = tenant_client
             .query_one("SELECT current_user::text", &[])
             .await
             .map(|r| r.get(0))
@@ -100,7 +182,7 @@ impl PgDb {
         // functions owned by netcore_auth. Fail startup when they are absent
         // or not executable rather than failing the first sign-in.
         let functions: Vec<String> = AUTH_FUNCTIONS.iter().map(|f| f.to_string()).collect();
-        let ready: i64 = tenant
+        let ready: i64 = tenant_client
             .query_one(
                 "SELECT count(*)
                  FROM unnest($1::text[]) AS f(signature)
@@ -124,17 +206,15 @@ impl PgDb {
                     .into(),
             ));
         }
-        Ok(Self {
-            client: Arc::new(Mutex::new(client)),
-            tenant: Arc::new(Mutex::new(tenant)),
-        })
+        drop(tenant_client);
+        Ok(db)
     }
 
     /// The schema is written with `IF NOT EXISTS` and idempotent seeds, so it
     /// can be applied on every boot. That keeps a fresh database and an
     /// upgraded one on the same path until versioned migrations arrive.
     pub async fn apply_schema(&self) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         client.batch_execute(PG_SCHEMA).await?;
         client.batch_execute(PG_AUTH_SCHEMA).await?;
         Ok(())
@@ -143,7 +223,7 @@ impl PgDb {
     /// Returns true when this call created the owner. The caller prints the
     /// generated password, once.
     pub async fn seed_owner(&self, password: &str) -> Result<bool, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         let count: i64 = client
             .query_one("SELECT COUNT(*) FROM users", &[])
             .await?
@@ -167,7 +247,7 @@ impl PgDb {
     /// connection that runs as `netcore_app`. The caller runs before any
     /// tenant is known, so row-level security itself would return nothing.
     pub async fn login_user(&self, username: &str) -> Result<Option<LoginRow>, CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         let row = client
             .query_opt(
                 "SELECT id, business_id, password_hash, role, active
@@ -194,7 +274,7 @@ impl PgDb {
         expires_at: i64,
         ip: &str,
     ) -> Result<(), CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         client
             .execute(
                 "SELECT public.netcore_create_session($1, $2, $3, $4, $5, $6)",
@@ -205,7 +285,7 @@ impl PgDb {
     }
 
     pub async fn touch_login(&self, user_id: &str) -> Result<(), CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         client
             .execute("SELECT public.netcore_touch_login($1)", &[&user_id])
             .await?;
@@ -213,7 +293,7 @@ impl PgDb {
     }
 
     pub async fn revoke_session(&self, session_id: &str) -> Result<(), CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         client
             .execute("SELECT public.netcore_revoke_session($1)", &[&session_id])
             .await?;
@@ -237,7 +317,7 @@ impl PgDb {
     }
 
     pub async fn password_hash(&self, user_id: &str) -> Result<Option<String>, CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         let row = client
             .query_one("SELECT public.netcore_password_hash($1)", &[&user_id])
             .await?;
@@ -253,7 +333,7 @@ impl PgDb {
         new_hash: &str,
         keep_session_id: &str,
     ) -> Result<(), CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         client
             .execute(
                 "SELECT public.netcore_change_password($1, $2, $3)",
@@ -273,7 +353,7 @@ impl PgDb {
              FROM users ORDER BY created_at";
         let rows = match business {
             None => {
-                let client = self.client.lock().await;
+                let client = self.platform.get().await?;
                 client.query(SQL, &[]).await?
             }
             Some(id) => self.tenant_query(id, SQL, &[]).await?,
@@ -312,7 +392,7 @@ impl PgDb {
         const SQL: &str = "SELECT business_id, role, active FROM users WHERE id = $1";
         let row = match business {
             None => {
-                let client = self.client.lock().await;
+                let client = self.platform.get().await?;
                 client.query_opt(SQL, &[&user_id]).await?
             }
             Some(id) => self.tenant_query_opt(id, SQL, &[&user_id]).await?,
@@ -321,7 +401,7 @@ impl PgDb {
     }
 
     pub async fn count_active_owners(&self) -> Result<i64, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         let row = client
             .query_one(
                 "SELECT COUNT(*) FROM users
@@ -401,7 +481,7 @@ impl PgDb {
         business: Option<&str>,
     ) -> Result<(), CentralError> {
         if let Some(id) = business {
-            let mut client = self.tenant.lock().await;
+            let mut client = self.tenant.get().await?;
             let tx = client.transaction().await?;
             tx.query_one("SELECT set_config('netcore.business_id', $1, true)", &[&id])
                 .await?;
@@ -418,7 +498,7 @@ impl PgDb {
             tx.commit().await?;
             return Ok(());
         }
-        let mut client = self.client.lock().await;
+        let mut client = self.platform.get().await?;
         let tx = client.transaction().await?;
         tx.execute(
             "UPDATE users SET password_hash = $1 WHERE id = $2",
@@ -447,7 +527,7 @@ impl PgDb {
         detail: Option<&str>,
         ip: Option<&str>,
     ) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         client
             .execute(
                 "INSERT INTO audit_log
@@ -473,7 +553,7 @@ impl PgDb {
         &self,
         token_hash: &str,
     ) -> Result<Option<(String, String, i64, bool)>, CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         let row = client
             .query_opt(
                 "SELECT session_id, user_id, expires_at, revoked
@@ -488,7 +568,7 @@ impl PgDb {
         &self,
         user_id: &str,
     ) -> Result<Option<(String, String, bool)>, CentralError> {
-        let client = self.tenant.lock().await;
+        let client = self.tenant.get().await?;
         let row = client
             .query_opt(
                 "SELECT username, role, active FROM public.netcore_user_by_id($1)",
@@ -498,14 +578,14 @@ impl PgDb {
         Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
     }
 
-    /// Parameterised read for the platform routes. Locking is per call; the
-    /// platform operations are short and Central's write volume is low.
+    /// Parameterised read for the platform routes. Each call borrows one
+    /// connection from the platform pool for the duration of the query.
     pub async fn query(
         &self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         Ok(client.query(sql, params).await?)
     }
 
@@ -514,7 +594,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         Ok(client.query_opt(sql, params).await?)
     }
 
@@ -523,7 +603,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         Ok(client.query_one(sql, params).await?)
     }
 
@@ -532,7 +612,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         Ok(client.execute(sql, params).await?)
     }
 
@@ -546,7 +626,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, CentralError> {
-        let mut client = self.tenant.lock().await;
+        let mut client = self.tenant.get().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT set_config('netcore.business_id', $1, true)",
@@ -564,7 +644,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, CentralError> {
-        let mut client = self.tenant.lock().await;
+        let mut client = self.tenant.get().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT set_config('netcore.business_id', $1, true)",
@@ -582,7 +662,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Row, CentralError> {
-        let mut client = self.tenant.lock().await;
+        let mut client = self.tenant.get().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT set_config('netcore.business_id', $1, true)",
@@ -600,7 +680,7 @@ impl PgDb {
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, CentralError> {
-        let mut client = self.tenant.lock().await;
+        let mut client = self.tenant.get().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT set_config('netcore.business_id', $1, true)",
@@ -614,7 +694,7 @@ impl PgDb {
 
     /// Upsert a settings map in one transaction.
     pub async fn set_settings(&self, entries: &[(String, String)]) -> Result<(), CentralError> {
-        let mut client = self.client.lock().await;
+        let mut client = self.platform.get().await?;
         let tx = client.transaction().await?;
         for (key, value) in entries {
             tx.execute(
@@ -632,7 +712,7 @@ impl PgDb {
     /// Replace the active licence and keep the subscription in step, in one
     /// transaction. Writes the licence row and updates the subscription in step.
     pub async fn write_license(&self, w: &LicenseWrite<'_>) -> Result<(), CentralError> {
-        let mut client = self.client.lock().await;
+        let mut client = self.platform.get().await?;
         let tx = client.transaction().await?;
         tx.execute(
             "UPDATE licenses SET status = 'expired'
@@ -701,14 +781,14 @@ impl PgDb {
     }
 
     /// Allocate the next invoice number and insert the row in one transaction.
-    /// The advisory lock keeps the per-year sequence single-writer once this
-    /// runs behind a pool; today the connection mutex already serialises it.
+    /// The advisory lock keeps the per-year sequence single-writer now that
+    /// pooled requests can run concurrently.
     pub async fn write_invoice(
         &self,
         w: &InvoiceWrite<'_>,
         prefix: &str,
     ) -> Result<String, CentralError> {
-        let mut client = self.client.lock().await;
+        let mut client = self.platform.get().await?;
         let tx = client.transaction().await?;
         tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&prefix])
             .await?;
@@ -755,7 +835,7 @@ impl PgDb {
         &self,
         p: &PaymentWrite<'_>,
     ) -> Result<PaymentOutcome, CentralError> {
-        let mut client = self.client.lock().await;
+        let mut client = self.platform.get().await?;
         let tx = client.transaction().await?;
         let outcome = payment_tx(&tx, p, None).await?;
         tx.commit().await?;
@@ -770,7 +850,7 @@ impl PgDb {
         business_id: &str,
         p: &PaymentWrite<'_>,
     ) -> Result<PaymentOutcome, CentralError> {
-        let mut client = self.tenant.lock().await;
+        let mut client = self.tenant.get().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT set_config('netcore.business_id', $1, true)",
@@ -785,7 +865,7 @@ impl PgDb {
     /// Void only an unpaid invoice, in one statement plus a read to explain a
     /// miss.
     pub async fn void_invoice(&self, id: &str) -> Result<VoidOutcome, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.platform.get().await?;
         let changed = client
             .execute(
                 "UPDATE platform_invoices SET status = 'void'
@@ -947,34 +1027,172 @@ async fn payment_tx(
     })
 }
 
-/// Open one connection with the retry policy used at startup. A failed
-/// connection fails startup; there is no fallback.
-async fn connect_client(url: &str) -> Result<Client, CentralError> {
+impl From<PoolError> for CentralError {
+    fn from(e: PoolError) -> Self {
+        match e {
+            PoolError::Backend(e) => CentralError::from(e),
+            other => CentralError::Api(netcore_api::ApiError::internal(format!(
+                "database pool unavailable: {other}"
+            ))),
+        }
+    }
+}
+
+/// Build the rustls connector. Server certificates are verified against the
+/// bundled Mozilla roots plus any PEM roots named by
+/// `NETCORE_CENTRAL_DATABASE_CA`. There is no option that skips verification.
+fn make_tls(ca_file: Option<&Path>) -> Result<MakeRustlsConnect, CentralError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let file = std::fs::File::open(path).map_err(|e| {
+            CentralError::Config(format!(
+                "NETCORE_CENTRAL_DATABASE_CA: cannot read {}: {e}",
+                path.display()
+            ))
+        })?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut added = 0usize;
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let cert = cert.map_err(|e| {
+                CentralError::Config(format!(
+                    "NETCORE_CENTRAL_DATABASE_CA: invalid PEM in {}: {e}",
+                    path.display()
+                ))
+            })?;
+            roots.add(cert).map_err(|e| {
+                CentralError::Config(format!(
+                    "NETCORE_CENTRAL_DATABASE_CA: certificate in {} rejected: {e}",
+                    path.display()
+                ))
+            })?;
+            added += 1;
+        }
+        if added == 0 {
+            return Err(CentralError::Config(format!(
+                "NETCORE_CENTRAL_DATABASE_CA: no certificates in {}",
+                path.display()
+            )));
+        }
+    }
+    // Only the `ring` provider is compiled in (see Cargo.toml), so the
+    // builder resolves that provider and the safe protocol defaults without a
+    // process-global install.
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
+}
+
+/// Error text with its `source` chain. `tokio-postgres` keeps the cause out of
+/// its own `Display` ("error performing TLS handshake"), so a startup failure
+/// would otherwise hide the certificate reason from the operator.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(inner) = source {
+        let part = inner.to_string();
+        if !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = inner.source();
+    }
+    text
+}
+
+fn pool_error_text(e: &PoolError) -> String {
+    match e {
+        PoolError::Backend(pg) => error_chain(pg),
+        other => error_chain(other),
+    }
+}
+
+fn parse_url(url: &str, name: &str) -> Result<tokio_postgres::Config, CentralError> {
+    url.parse()
+        .map_err(|e| CentralError::Config(format!("{name} is not a valid PostgreSQL URL: {e}")))
+}
+
+/// Outside `NETCORE_DEV=1` a URL must ask for TLS. `sslmode=require` here is
+/// verified TLS: rustls checks the certificate chain and hostname, and there
+/// is no unverified mode.
+fn require_ssl(config: &tokio_postgres::Config, name: &str) -> Result<(), CentralError> {
+    if config.get_ssl_mode() != tokio_postgres::config::SslMode::Require {
+        return Err(CentralError::Config(format!(
+            "{name} must set sslmode=require when NETCORE_DEV is not set; \
+             Central refuses plaintext database transport in production"
+        )));
+    }
+    Ok(())
+}
+
+fn build_pool(
+    pg_config: tokio_postgres::Config,
+    tls: MakeRustlsConnect,
+    switch_role: bool,
+    settings: &PgSettings,
+) -> Result<Pool, CentralError> {
+    let connect = PgConnect { tls, switch_role };
+    let manager = Manager::from_connect(pg_config, connect, ManagerConfig::default());
+    Pool::builder(manager)
+        .max_size(settings.pool_size)
+        .wait_timeout(Some(settings.acquire_timeout))
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|e| CentralError::Config(format!("database pool configuration failed: {e}")))
+}
+
+/// One connection attempt from a deadpool manager. When `switch_role` is set,
+/// the new connection runs `SET ROLE netcore_app` before deadpool hands it to
+/// a caller. `RecyclingMethod::Fast` never re-runs that statement, so it has
+/// to happen here on creation.
+struct PgConnect {
+    tls: MakeRustlsConnect,
+    switch_role: bool,
+}
+
+impl deadpool_postgres::Connect for PgConnect {
+    fn connect(
+        &self,
+        pg_config: &tokio_postgres::Config,
+    ) -> BoxFuture<'_, Result<(PgClient, tokio::task::JoinHandle<()>), tokio_postgres::Error>> {
+        let tls = self.tls.clone();
+        let pg_config = pg_config.clone();
+        let switch_role = self.switch_role;
+        Box::pin(async move {
+            let (client, connection) = pg_config.connect(tls).await?;
+            let task = tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    tracing::error!(error = %e, "postgres connection closed");
+                }
+            });
+            if switch_role {
+                if let Err(e) = client.batch_execute("SET ROLE netcore_app").await {
+                    task.abort();
+                    return Err(e);
+                }
+            }
+            Ok((client, task))
+        })
+    }
+}
+
+/// Take one connection from the pool with the retry policy used at startup. A
+/// failed connection after these attempts fails startup; there is no fallback.
+async fn wait_for_pool(pool: &Pool) -> Result<deadpool_postgres::Client, PoolError> {
     let mut last_error = None;
     for attempt in 0..CONNECT_ATTEMPTS {
-        match tokio_postgres::connect(url, NoTls).await {
-            Ok((client, connection)) => {
-                tokio::spawn(async move {
-                    if let Err(e) = connection.await {
-                        tracing::error!(error = %e, "postgres connection closed");
-                    }
-                });
-                return Ok(client);
-            }
+        match pool.get().await {
+            Ok(client) => return Ok(client),
             Err(e) => {
                 last_error = Some(e);
                 if attempt + 1 < CONNECT_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
     }
-    Err(CentralError::Config(format!(
-        "postgres connection failed: {}",
-        last_error
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "unknown error".into())
-    )))
+    Err(last_error.unwrap_or(PoolError::Closed))
 }
 
 fn user_row(r: tokio_postgres::Row) -> UserRow {

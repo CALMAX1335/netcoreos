@@ -26,4 +26,9 @@ tokio.workspace = true
 tower-http.workspace = true
 ed25519-dalek.workspace = true
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
+deadpool-postgres = "0.15"
+tokio-postgres-rustls = { version = "0.14", features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+webpki-roots = "1"
 async-trait = "0.1"

@@ -122,8 +122,12 @@ The PostgreSQL schema carries the same isolation as row-level security:
 on direct table access. `scripts/test-postgres-rls.ps1` proves the policies on
 PostgreSQL 18.1, including blocked cross-tenant writes and composite foreign
 keys. The service serves every Central route on PostgreSQL: platform sessions
-use the platform connection, business sessions use the `netcore_app`
-connection and set the tenant inside each transaction. Authentication — login
+use the platform pool, business sessions use the `netcore_app` pool and set
+the tenant inside each transaction. Both are `deadpool-postgres` pools (size
+`NETCORE_CENTRAL_DB_POOL_SIZE`, default 8 per role) connecting through rustls
+with verified server certificates (bundled Mozilla roots plus optional
+`NETCORE_CENTRAL_DATABASE_CA`); outside `NETCORE_DEV=1` both database URLs
+must set `sslmode=require` or startup fails. Authentication — login
 lookup, session resolution, logout, password change, `me` — runs as
 `netcore_app` through eight narrow `SECURITY DEFINER` functions owned by
 `netcore_auth` (`NOLOGIN`, `BYPASSRLS`; `search_path` pinned to `pg_catalog`;
@@ -199,10 +203,9 @@ Gaps, stated rather than papered over:
 
 - The console is served over HTTP on the LAN. TLS termination is not
   configured; do not expose it beyond a trusted network.
-- Central connects to PostgreSQL with `NoTls`. Database transport encryption
-  requires a connector and a verification run that has not happened.
-- Central holds two mutex-guarded database connections, not a pool. It is
-  correct and serialised, not tuned.
+- Central's database TLS and per-role pools are proven on a throwaway cluster
+  (`scripts/test-central-tls-pool.ps1`), including pool growth under a held
+  table lock; pool sizing under sustained production load is untested.
 - The `postgres:18` CI job is written but has never run here.
 - The update client (signed manifests) is a stub: `/updates/check` returns
   501.

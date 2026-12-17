@@ -102,15 +102,20 @@ done
 psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f database/tests/postgres_bootstrap.sql
 ```
 
-Then start the service:
+Then start the service. Production requires verified TLS, so the URLs carry
+`sslmode=require` and the server's CA is supplied as a PEM file:
 
 ```bash
 export NETCORE_BIND=127.0.0.1:9090
-export NETCORE_CENTRAL_DATABASE_URL="postgres://netcore_platform:<password>@127.0.0.1:5432/netcore_central"
+export NETCORE_CENTRAL_DATABASE_URL="postgres://netcore_platform:<password>@db.example.net:5432/netcore_central?sslmode=require"
+export NETCORE_CENTRAL_DATABASE_CA=/etc/netcore-central/db-ca.pem   # private CA root(s), when needed
 export NETCORE_TOKEN_SECRET="$(openssl rand -hex 32)"
 export NETCORE_LICENSE_SIGNING_KEY="$(openssl rand -hex 32)"   # Ed25519 seed
 ./target/release/netcore-central
 ```
+
+If `NETCORE_CENTRAL_APP_DATABASE_URL` is used, it must set `sslmode=require`
+too.
 
 `NETCORE_LICENSE_SIGNING_KEY` is the private Ed25519 seed. Without it Central
 starts but refuses to issue licences — it will not invent a signature. Back
@@ -142,6 +147,24 @@ platform connection. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on
 boot, which needs DDL rights; leave it off in production and apply the
 migrations with an administrator role.
 
+Database transport is rustls with certificate verification always on.
+Trusted roots are the bundled Mozilla set plus any PEM certificates in
+`NETCORE_CENTRAL_DATABASE_CA` (one or more roots; an unreadable or empty file
+fails startup). `sslmode` accepts `disable`, `prefer` (default) and `require`:
+`prefer` uses verified TLS when the server offers it and plaintext only when
+the server says it does not support TLS; `require` refuses plaintext. There is
+no unverified mode, so a hostname or CA mismatch fails the connection instead
+of downgrading it. With `NETCORE_DEV` unset, Central refuses to start unless
+every configured database URL sets `sslmode=require`; `NETCORE_DEV=1` exists
+for loopback development and the repository harnesses.
+
+Connections are pooled per role (platform and tenant) with
+`deadpool-postgres`. `NETCORE_CENTRAL_DB_POOL_SIZE` sets the maximum
+connections per pool (default 8, allowed 1 to 64) and
+`NETCORE_CENTRAL_DB_POOL_TIMEOUT` the seconds a request waits for a free
+connection (default 30). Each Central process can hold up to twice the pool
+size; size it against the server's `max_connections`.
+
 The PostgreSQL schema and its row-level security are proven separately:
 `scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies every
 `*.postgres.sql` migration under `database/migrations/central` and the role
@@ -157,9 +180,20 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rl
 `scripts/smoke-central-pg.ps1` does the same and then drives the full HTTP
 surface against the real binary, including a business paying its own invoice
 and being refused another tenant's. `-Playwright -Paid` additionally runs both
-browser suites with Central on PostgreSQL. Remaining limits: the connection
-uses `NoTls`, there is one connection per role rather than a pool, and the CI
-job has not run here. See `docs/CENTRAL-POSTGRES-PORT.md`.
+browser suites with Central on PostgreSQL. `scripts/test-central-tls-pool.ps1`
+starts Central in production mode against a throwaway cluster with `ssl = on`
+and a private CA made with OpenSSL, and proves verified TLS on every pooled
+connection, pool growth for both roles, the TLS/pool startup refusals and the
+dedicated `netcore_app` login:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-central-tls-pool.ps1 `
+  -CentralExe .\target\debug\netcore-central.exe `
+  -OpenSsl C:\path\to\openssl.exe
+```
+
+Remaining limits: pool sizing under real load is untested, and the CI jobs
+have not run here. See `docs/CENTRAL-POSTGRES-PORT.md`.
 
 To prove the full commercial chain — Central signs, the router verifies
 offline, paid modules unlock, the CLI operates the router — run:

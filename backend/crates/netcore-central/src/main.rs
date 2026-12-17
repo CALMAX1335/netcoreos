@@ -9,6 +9,7 @@
 //! `netcore.business_id`, and every query filters on the scope as well. See
 //! `AppState::scope`.
 
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
@@ -27,7 +28,7 @@ mod pg;
 mod routes;
 mod state;
 
-use pg::PgDb;
+use pg::{PgDb, PgSettings};
 use state::AppState;
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,16 @@ pub struct CentralConfig {
     /// Off by default: a deployment applies migrations deliberately with an
     /// administrator role.
     pub migrate: bool,
+    /// `NETCORE_CENTRAL_DB_POOL_SIZE`. Connections per pool (platform and
+    /// tenant each). Default 8, allowed 1..=64.
+    pub db_pool_size: usize,
+    /// `NETCORE_CENTRAL_DB_POOL_TIMEOUT`. Seconds a request waits for a free
+    /// pooled connection before failing. Default 30.
+    pub db_pool_timeout_secs: u64,
+    /// `NETCORE_CENTRAL_DATABASE_CA`. Optional PEM file with additional
+    /// trusted PostgreSQL server roots (private CA). Public Mozilla roots are
+    /// always loaded; there is no option to skip verification.
+    pub database_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +128,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = CentralConfig::from_env()?;
 
     // An unreachable database fails startup; there is no fallback.
-    let pg = PgDb::connect(&cfg.database_url, cfg.app_database_url.as_deref()).await?;
+    let pg = PgDb::connect(
+        &cfg.database_url,
+        cfg.app_database_url.as_deref(),
+        &PgSettings {
+            pool_size: cfg.db_pool_size,
+            acquire_timeout: std::time::Duration::from_secs(cfg.db_pool_timeout_secs),
+            ca_file: cfg.database_ca.clone(),
+            require_tls: !cfg.dev_mode,
+        },
+    )
+    .await?;
     if cfg.migrate {
         pg.apply_schema().await?;
     }
@@ -130,7 +151,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         print_owner_credentials(&password);
     }
     tracing::info!(
-        "PostgreSQL backend: platform connection serves staff; tenant requests run as netcore_app under row-level security"
+        pool_size = cfg.db_pool_size,
+        tls_required = !cfg.dev_mode,
+        "PostgreSQL backend: pooled connections; platform pool serves staff, tenant pool runs as netcore_app under row-level security"
     );
 
     let signing_key = load_signing_key();
@@ -251,6 +274,45 @@ impl CentralConfig {
             }
         }
 
+        let database_ca = std::env::var("NETCORE_CENTRAL_DATABASE_CA")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let db_pool_size = match std::env::var("NETCORE_CENTRAL_DB_POOL_SIZE") {
+            Ok(raw) => {
+                let n: usize = raw.trim().parse().map_err(|_| {
+                    CentralError::Config(
+                        "NETCORE_CENTRAL_DB_POOL_SIZE must be an integer between 1 and 64".into(),
+                    )
+                })?;
+                if !(1..=64).contains(&n) {
+                    return Err(CentralError::Config(
+                        "NETCORE_CENTRAL_DB_POOL_SIZE must be between 1 and 64".into(),
+                    ));
+                }
+                n
+            }
+            Err(_) => 8,
+        };
+        let db_pool_timeout_secs = match std::env::var("NETCORE_CENTRAL_DB_POOL_TIMEOUT") {
+            Ok(raw) => {
+                let n: u64 = raw.trim().parse().map_err(|_| {
+                    CentralError::Config(
+                        "NETCORE_CENTRAL_DB_POOL_TIMEOUT must be a positive number of seconds"
+                            .into(),
+                    )
+                })?;
+                if n == 0 {
+                    return Err(CentralError::Config(
+                        "NETCORE_CENTRAL_DB_POOL_TIMEOUT must be at least 1 second".into(),
+                    ));
+                }
+                n
+            }
+            Err(_) => 30,
+        };
+
         Ok(Self {
             bind: std::env::var("NETCORE_BIND").unwrap_or_else(|_| "127.0.0.1:9090".into()),
             token_secret,
@@ -265,6 +327,9 @@ impl CentralConfig {
             migrate: std::env::var("NETCORE_CENTRAL_MIGRATE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            db_pool_size,
+            db_pool_timeout_secs,
+            database_ca,
         })
     }
 }
