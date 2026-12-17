@@ -72,11 +72,13 @@ DHCP, DNS or firewall operation.
 Central runs only on PostgreSQL. `NETCORE_CENTRAL_DATABASE_URL` is required and
 an absent or unreachable URL fails startup; the SQLite Central path was removed
 in phase 7 (the router keeps SQLite). Platform staff are served on a `BYPASSRLS`
-connection; business sessions run on a second connection as `netcore_app`, with
-the tenant set transaction-locally from the authenticated session, and read
-their own businesses, routers, tickets, audit, invoices, payments and users.
-Both HTTP and browser suites run against it. Remaining caveats — database TLS,
-pooling, a CI run and the `SECURITY DEFINER` login hardening — are named in
+connection; business sessions and authentication run on a second connection as
+`netcore_app`, with the tenant set transaction-locally from the authenticated
+session, and read their own businesses, routers, tickets, audit, invoices,
+payments and users. Authentication calls narrow `SECURITY DEFINER` functions
+owned by `netcore_auth`, so the login path does not use the platform
+connection. Both HTTP and browser suites run against it. Remaining caveats —
+database TLS, pooling and a CI run — are named in
 `docs/CENTRAL-POSTGRES-PORT.md`.
 
 ## 4. Licensing
@@ -116,16 +118,19 @@ Every business-scoped row carries `business_id`. Enforcement as built:
 
 The PostgreSQL schema carries the same isolation as row-level security:
 `netcore_app` is scoped by `current_setting('netcore.business_id')`,
-`netcore_platform` holds `BYPASSRLS`, and an unscoped session sees zero rows.
-`scripts/test-postgres-rls.ps1` proves the policies on PostgreSQL 18.1,
-including blocked cross-tenant writes and composite foreign keys. The service
-serves every Central route on PostgreSQL: platform sessions use the platform
-connection, business sessions use the `netcore_app` connection and set the
-tenant inside each transaction. Business-reachable handlers keep an explicit
-`business_id` filter as the second check; platform-only handlers answer 403.
-Self-service authentication (login lookup, logout, password change, `me`) is
-keyed by the verified token identity and stays on the platform connection
-because the session must be found before its tenant is known.
+`netcore_platform` holds `BYPASSRLS`, and an unscoped session sees zero rows
+on direct table access. `scripts/test-postgres-rls.ps1` proves the policies on
+PostgreSQL 18.1, including blocked cross-tenant writes and composite foreign
+keys. The service serves every Central route on PostgreSQL: platform sessions
+use the platform connection, business sessions use the `netcore_app`
+connection and set the tenant inside each transaction. Authentication — login
+lookup, session resolution, logout, password change, `me` — runs as
+`netcore_app` through eight narrow `SECURITY DEFINER` functions owned by
+`netcore_auth` (`NOLOGIN`, `BYPASSRLS`; `search_path` pinned to `pg_catalog`;
+`EXECUTE` granted only to `netcore_app`), so the login path does not ride on
+`BYPASSRLS`. Business-reachable handlers keep an explicit `business_id` filter
+as the second check; platform-only handlers answer 403. It is keyed by the
+verified token identity and takes no tenant from the request.
 `scripts/smoke-central-pg.ps1` drives both audiences, proves with a bare
 `netcore_app` session that an unscoped connection reads zero rows, and runs
 both Playwright suites with Central on PostgreSQL.

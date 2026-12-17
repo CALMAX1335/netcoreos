@@ -4,10 +4,14 @@
 //! business accounts (scoped to exactly one business). The token carries the
 //! tenant, and every business-scoped route re-checks it against the database.
 //!
-//! Login and session lookups run on the platform connection because the
-//! session must be resolved before its tenant is known. User management runs
-//! on the tenant connection under row-level security; platform staff manage
-//! any business explicitly.
+//! Authentication — login, logout, session resolution and password change —
+//! runs on the tenant connection as `netcore_app` through narrow
+//! `SECURITY DEFINER` functions owned by `netcore_auth`: a session must be
+//! resolved before its tenant is known, and an unscoped `netcore_app` sees
+//! zero rows in `users` and `sessions`. The platform connection (`BYPASSRLS`)
+//! serves platform staff operations only. User management runs on the tenant
+//! connection under row-level security; platform staff manage any business
+//! explicitly.
 
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;

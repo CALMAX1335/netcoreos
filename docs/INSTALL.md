@@ -93,10 +93,12 @@ Central is the platform operator's service. It has its own PostgreSQL database
 and its own payment/SMS configuration; it never reuses a router's credentials.
 There is no SQLite backend for Central.
 
-Apply the schema and role bootstrap as an administrator:
+Apply the migrations and role bootstrap as an administrator, in name order:
 
 ```bash
-psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f database/migrations/central/0001_init.postgres.sql
+for f in database/migrations/central/*.postgres.sql; do
+  psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f "$f"
+done
 psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 -f database/tests/postgres_bootstrap.sql
 ```
 
@@ -119,10 +121,15 @@ On first start Central creates an `owner` account. Set
 one from the console. Change it after signing in.
 
 `NETCORE_CENTRAL_DATABASE_URL` is required: an absent or unreachable URL fails
-startup instead of falling back. Platform staff run on the login in that URL,
-which needs `BYPASSRLS`. Business sessions run on a second connection that must
-be `netcore_app`, the role the row-level policies are written for. Grant
-membership once:
+startup instead of falling back. Platform staff operations run on the login in
+that URL, which needs `BYPASSRLS`. Business sessions and authentication run on
+a second connection that must be `netcore_app`, the role the row-level
+policies are written for. Authentication calls eight `SECURITY DEFINER`
+functions owned by `netcore_auth` (`NOLOGIN`, `BYPASSRLS`); the bootstrap
+creates that role, assigns the functions and grants `EXECUTE` to `netcore_app`
+only, so the login path never runs on the platform connection. Central checks
+at startup that the functions resolve and are executable and refuses to start
+otherwise. Grant membership once:
 
 ```sql
 GRANT netcore_app TO netcore_platform;   -- one direction only
@@ -133,13 +140,14 @@ instead. Central verifies `current_user` at startup and refuses to start if the
 tenant connection is not `netcore_app` — it will not serve business data on the
 platform connection. `NETCORE_CENTRAL_MIGRATE=1` applies the Postgres schema on
 boot, which needs DDL rights; leave it off in production and apply the
-migration with an administrator role.
+migrations with an administrator role.
 
 The PostgreSQL schema and its row-level security are proven separately:
-`scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies
-`database/migrations/central/0001_init.postgres.sql`, creates the two service
-roles, and asserts tenant isolation. It needs the PostgreSQL binaries and
-leaves no database behind:
+`scripts/test-postgres-rls.ps1` creates a throwaway cluster, applies every
+`*.postgres.sql` migration under `database/migrations/central` and the role
+bootstrap, and asserts tenant isolation plus the metadata, privileges and
+unscoped behaviour of the definer authentication functions. It needs the
+PostgreSQL binaries and leaves no database behind:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-postgres-rls.ps1 `
@@ -211,9 +219,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-central-pg
   -Playwright -Paid -NodeBin C:\path\to\node-v26.14.0-win-x64
 ```
 
-To run Playwright directly, prepare a PostgreSQL database (apply
-`0001_init.postgres.sql` and `postgres_bootstrap.sql`), build the workspace and
-console, then run:
+To run Playwright directly, prepare a PostgreSQL database (apply every
+`*.postgres.sql` migration under `database/migrations/central` and
+`postgres_bootstrap.sql`), build the workspace and console, then run:
 
 ```powershell
 cd web

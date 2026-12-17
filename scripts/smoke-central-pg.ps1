@@ -52,9 +52,11 @@ foreach ($exe in @($initdb, $pgctl, $psql, $createdb, $isready)) {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-$migration = Join-Path $repo "database\migrations\central\0001_init.postgres.sql"
+$migrations = @(Get-ChildItem (Join-Path $repo "database\migrations\central") -Filter "*.postgres.sql" |
+    Sort-Object Name | ForEach-Object { $_.FullName })
+if ($migrations.Count -eq 0) { throw "no Central migrations found" }
 $bootstrap = Join-Path $repo "database\tests\postgres_bootstrap.sql"
-foreach ($file in @($migration, $bootstrap)) {
+foreach ($file in @($migrations) + @($bootstrap)) {
     if (-not (Test-Path $file)) { throw "SQL file not found: $file" }
 }
 
@@ -214,15 +216,18 @@ try {
 
     $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $pgDb)
     if ($r.Code -ne 0) { throw "createdb failed (exit $($r.Code)):`n$($r.Output)" }
-    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
-    if ($r.Code -ne 0) { throw "schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+    foreach ($migration in $migrations) {
+        $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+        if ($r.Code -ne 0) { throw "schema apply failed on $(Split-Path -Leaf $migration) (exit $($r.Code)):`n$($r.Output)" }
+    }
     $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
     if ($r.Code -ne 0) { throw "bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
 
-    # The service connects as the platform role, which bypasses RLS for the
-    # authentication lookup. The schema is applied here by the administrator
-    # role; the service is started with NETCORE_CENTRAL_MIGRATE=0 so it does
-    # not attempt DDL with a runtime account.
+    # The service connects as the platform role, which bypasses RLS for
+    # platform staff operations only; authentication runs as netcore_app
+    # through the definer functions. The schema is applied here by the
+    # administrator role; the service is started with NETCORE_CENTRAL_MIGRATE=0
+    # so it does not attempt DDL with a runtime account.
     $grant = "ALTER ROLE $pgUser LOGIN PASSWORD '$pgPassword'; " +
              "ALTER ROLE netcore_app LOGIN PASSWORD 'pg-smoke-app-2026';"
     $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $pgDb, "-v", "ON_ERROR_STOP=1", "-q", "-c", $grant)
@@ -649,8 +654,10 @@ try {
         $e2eDb = "netcore_central_e2e"
         $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $e2eDb)
         if ($r.Code -ne 0) { throw "e2e createdb failed (exit $($r.Code)):`n$($r.Output)" }
-        $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $e2eDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
-        if ($r.Code -ne 0) { throw "e2e schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+        foreach ($migration in $migrations) {
+            $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $e2eDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+            if ($r.Code -ne 0) { throw "e2e schema apply failed on $(Split-Path -Leaf $migration) (exit $($r.Code)):`n$($r.Output)" }
+        }
         $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $e2eDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
         if ($r.Code -ne 0) { throw "e2e bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
 
@@ -675,8 +682,10 @@ try {
             $paidDb = "netcore_central_e2e_paid"
             $r = Invoke-Native $createdb @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", $paidDb)
             if ($r.Code -ne 0) { throw "paid createdb failed (exit $($r.Code)):`n$($r.Output)" }
-            $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $paidDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
-            if ($r.Code -ne 0) { throw "paid schema apply failed (exit $($r.Code)):`n$($r.Output)" }
+            foreach ($migration in $migrations) {
+                $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $paidDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+                if ($r.Code -ne 0) { throw "paid schema apply failed on $(Split-Path -Leaf $migration) (exit $($r.Code)):`n$($r.Output)" }
+            }
             $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$PgPort", "-U", "postgres", "-d", $paidDb, "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
             if ($r.Code -ne 0) { throw "paid bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
 

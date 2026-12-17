@@ -79,8 +79,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Apply schema and roles
         run: |
-          psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
-            -f database/migrations/central/0001_init.postgres.sql
+          for f in database/migrations/central/*.postgres.sql; do
+            psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 -f "$f"
+          done
           psql -h 127.0.0.1 -U postgres -d netcore_test -v ON_ERROR_STOP=1 \
             -f database/tests/postgres_bootstrap.sql
       - name: Row-level security suite
@@ -111,7 +112,9 @@ jobs:
         run: |
           for db in netcore_e2e_central netcore_e2e_paid; do
             psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db"
-            psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -f database/migrations/central/0001_init.postgres.sql
+            for f in database/migrations/central/*.postgres.sql; do
+              psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -f "$f"
+            done
             psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -f database/tests/postgres_bootstrap.sql
           done
           psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "ALTER ROLE netcore_platform LOGIN PASSWORD 'ci-platform-2026'; ALTER ROLE netcore_app LOGIN PASSWORD 'ci-app-2026';"

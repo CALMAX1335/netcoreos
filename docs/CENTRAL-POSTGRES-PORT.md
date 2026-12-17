@@ -10,8 +10,12 @@ its own device.
 Platform staff are served on a `BYPASSRLS` connection; business sessions are
 served on a second connection that switches to `netcore_app`, sets the tenant
 for the duration of one transaction, and runs the same SQL under row-level
-security. Both HTTP and browser suites pass with Central on PostgreSQL. The
-remaining caveats are listed at the end; read them before repeating the claim.
+security. Authentication — login, session lookup, logout, password change —
+runs on that second connection as `netcore_app` through narrow
+`SECURITY DEFINER` functions owned by `netcore_auth`, so the login path does
+not ride on `BYPASSRLS`. Both HTTP and browser suites pass with Central on
+PostgreSQL. The remaining caveats are listed at the end; read them before
+repeating the claim.
 
 ## Why the port was done
 
@@ -82,19 +86,20 @@ The Postgres schema forces row-level security on `users`, `sessions`,
 
 Two connections, with one narrow seam between them:
 
-- **`netcore_platform`** (`BYPASSRLS`): schema migration, owner seeding,
-  platform-staff requests, and the authentication lookup by token hash /
-  username. The auth queries are fixed SQL in one module — no request input is
-  interpolated into them.
-- **`netcore_app`** (RLS): every business-scoped request. It logs in as the
-  service role and runs `SET ROLE netcore_app` once at startup, or logs in
-  directly as `netcore_app` when `NETCORE_CENTRAL_APP_DATABASE_URL` is set.
-  Startup verifies `current_user` and fails if it is not `netcore_app`. Each
-  tenant call opens a transaction, runs
-  `set_config('netcore.business_id', $1, true)` with the value from the
-  authenticated session (`state.scope()`), executes, and commits. The `true`
-  makes the setting transaction-local, so the next borrower of the connection
-  starts unscoped. Client-supplied tenant ids never reach the GUC.
+- **`netcore_platform`** (`BYPASSRLS`): schema migration, owner seeding and
+  platform-staff requests. Platform staff need cross-tenant read and write for
+  businesses, licences, billing and support; no authentication query runs on
+  this connection.
+- **`netcore_app`** (RLS): every business-scoped request and every
+  authentication call. It logs in as the service role and runs
+  `SET ROLE netcore_app` once at startup, or logs in directly as `netcore_app`
+  when `NETCORE_CENTRAL_APP_DATABASE_URL` is set. Startup verifies
+  `current_user` and fails if it is not `netcore_app`. Each tenant call opens a
+  transaction, runs `set_config('netcore.business_id', $1, true)` with the
+  value from the authenticated session (`state.scope()`), executes, and
+  commits. The `true` makes the setting transaction-local, so the next borrower
+  of the connection starts unscoped. Client-supplied tenant ids never reach the
+  GUC.
 
 Role membership runs one way: `GRANT netcore_app TO netcore_platform`, added to
 `database/tests/postgres_bootstrap.sql`. Platform staff can drop to the
@@ -107,12 +112,25 @@ Handlers that serve both audiences keep the explicit
 trusted to be the only one. Handlers that are platform-only call
 `require_platform` and answer HTTP 403 to a business session.
 
-Recommended hardening before production: replace the platform-role auth lookup
-with a `SECURITY DEFINER` function such as
-`netcore_authenticate(token_hash text)` that returns only
-`(session_id, user_id, expires_at, revoked, username, role, active)`. That
-removes `BYPASSRLS` from the login path. It is a schema change and gets its own
-migration and RLS test.
+### Definer authentication
+
+Login, token resolution and password change must read `users` and `sessions`
+before a tenant is known; an unscoped `netcore_app` sees zero rows there.
+`database/migrations/central/0002_auth_functions.postgres.sql` defines eight
+narrow `SECURITY DEFINER` functions (token authentication, user by id, login
+lookup, session create, touch login, session revoke, password hash, password
+change). `postgres_bootstrap.sql` creates `netcore_auth` — `NOLOGIN`,
+`BYPASSRLS` — transfers the functions to it, revokes `EXECUTE` from `PUBLIC`
+and grants it only to `netcore_app`. Each function pins
+`SET search_path = pg_catalog`, qualifies its table references and returns
+only the columns its caller needs. `PgDb` calls them on the tenant connection;
+the platform connection serves no authentication query. `PgDb::connect`
+checks that all eight functions resolve and are executable by `netcore_app`
+and fails startup otherwise. `database/tests/postgres_rls.sql` asserts
+`prosecdef`, ownership, the pinned `search_path`, the `EXECUTE` privileges and
+the behaviour of each function while unscoped, including that a session cannot
+claim another business and that a password change keeps only the caller's
+session.
 
 ## Client choice
 
@@ -150,12 +168,15 @@ Each phase ended green on the gate before the next started.
    migrations with an administrator role. Live connect proven against the
    local PostgreSQL 18.1 throwaway cluster.
 2. **Authentication. Done.** Login, logout, `me`, password change, user
-   list/create/patch. Auth lookup through the platform role; sessions, users
-   and audit rows written there too, scoped in the handler. Covered by
-   `scripts/smoke-central-pg.ps1`: platform and business login, scoped user
-   listing, cross-tenant patch refused 404, session revoked on deactivation,
-   login refused while disabled, owner password reset, self-service password
-   change, logout revocation, audit rows written in Postgres.
+   list/create/patch. Since the definer hardening below, login lookups, session
+   resolution and password writes run on the tenant connection as
+   `netcore_app` through the `netcore_auth` functions; user management and
+   audit writes for platform staff run through the platform connection, scoped
+   in the handler. Covered by `scripts/smoke-central-pg.ps1`: platform and business
+   login, scoped user listing, cross-tenant patch refused 404, session revoked
+   on deactivation, login refused while disabled, owner password reset,
+   self-service password change, logout revocation, audit rows written in
+   Postgres.
 3. **Platform routes. Done.** Businesses, routers, support, settings, audit and
    dashboard. Gate covers business create/list/detail/patch/status, routers,
    settings round-trip, ticket body and resolution, dashboard totals and audit
@@ -211,6 +232,17 @@ Each phase ended green on the gate before the next started.
    updated. Route structure, tests (66 total), fmt, clippy and the full
    PostgreSQL smoke gate were re-run after the deletion.
 
+Post-port hardening:
+
+- **Definer authentication. Done.** `0002_auth_functions.postgres.sql` adds the
+  eight `SECURITY DEFINER` functions; `postgres_bootstrap.sql` creates
+  `netcore_auth` (`NOLOGIN`, `BYPASSRLS`), transfers function ownership,
+  revokes `EXECUTE` from `PUBLIC` and grants it to `netcore_app`; `PgDb` calls
+  the functions on the tenant connection and verifies them at startup; the RLS
+  suite proves their metadata, privileges and unscoped behaviour. All script
+  harnesses and the CI jobs now apply every `database/migrations/central/
+  *.postgres.sql` file in name order before the bootstrap.
+
 ## Non-negotiables
 
 - The GUC for a business session comes from the authenticated session, never
@@ -218,8 +250,10 @@ Each phase ended green on the gate before the next started.
   target id taken from the row it just read (user management) or from the
   creation request it is authorised to make; platform authority is not widened
   by this.
-- Business requests run as `netcore_app`; platform requests as
-  `netcore_platform`. A route does not choose its own role from client input.
+- Business requests and authentication run as `netcore_app` (authentication
+  only through the `SECURITY DEFINER` entry points owned by `netcore_auth`);
+  platform staff requests run as `netcore_platform`. A route does not choose
+  its own role from client input.
 - A failed connection fails the request and startup. There is no silent
   fallback: Central has no second datastore.
 - Payments and licence issue remain transactional. A half-applied payment is
@@ -231,13 +265,12 @@ Each phase ended green on the gate before the next started.
 - **No pool.** Two mutex-guarded connections, not a pool. Correct, not fast.
 - **CI unrun.** The `postgres` and `console` jobs exist but have never
   executed on a runner here.
-- **Login still uses `BYPASSRLS`.** The `SECURITY DEFINER` hardening above is
-  not written.
 - **Self-service auth stays keyed by session identity.** Password change,
   logout and `me` act on the user id in the verified token; they do not take a
-  tenant from the request. They run on the platform connection because the
-  session row must be found before the tenant is known. User listing, user
-  management and business summary run on the tenant connection.
+  tenant from the request. They resolve the session through the definer
+  functions on the `netcore_app` connection. User listing, user management and
+  business summary run on the tenant connection; platform staff user
+  management runs on the platform connection.
 - **Audit writes use the control-plane connection.** `audit_log` accepts
   platform rows (`business_id NULL`) and carries an explicit tenant id for
   business actions; reading the trail is tenant-scoped.
@@ -246,8 +279,9 @@ Each phase ended green on the gate before the next started.
 
 `scripts/smoke-central-pg.ps1` is the single Central gate. It initialises a
 throwaway PostgreSQL cluster with the same binaries as
-`test-postgres-rls.ps1`, applies `0001_init.postgres.sql` and the role
-bootstrap as the administrator role, grants login to both roles, starts
+`test-postgres-rls.ps1`, applies every `*.postgres.sql` migration under
+`database/migrations/central` in name order and the role bootstrap as the
+administrator role, grants login to both roles, starts
 `netcore-central` with `NETCORE_CENTRAL_DATABASE_URL` and
 `NETCORE_CENTRAL_MIGRATE=0`, and drives the whole HTTP surface. Ports and data
 directories are temporary and removed on exit; the owner password, role

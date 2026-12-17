@@ -1,8 +1,9 @@
 -- NetCore Central — PostgreSQL row-level security proof.
 --
--- Run against a database that has 0001_init.postgres.sql and
--- postgres_bootstrap.sql applied. Connect as a superuser: the script uses
--- SET ROLE to switch between the two service roles.
+-- Run against a database that has 0001_init.postgres.sql,
+-- 0002_auth_functions.postgres.sql and postgres_bootstrap.sql applied.
+-- Connect as a superuser: the script uses SET ROLE to switch between the
+-- service roles.
 --
 -- Every assertion is made by the database, not by the caller. A failure
 -- raises an exception and ON_ERROR_STOP makes psql exit non-zero. The whole
@@ -267,6 +268,131 @@ END
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Authentication functions: SECURITY DEFINER, owned by netcore_auth, callable
+-- by netcore_app with no tenant set. The unscoped block above proved the same
+-- role reads zero rows from users and sessions directly.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+    n integer;
+    fn text;
+    is_definer boolean;
+    owner_name text;
+    owner_bypass boolean;
+    config text[];
+BEGIN
+    FOREACH fn IN ARRAY ARRAY[
+        'netcore_authenticate(text)',
+        'netcore_user_by_id(text)',
+        'netcore_login_lookup(text)',
+        'netcore_create_session(text,text,text,text,bigint,text)',
+        'netcore_touch_login(text)',
+        'netcore_revoke_session(text)',
+        'netcore_password_hash(text)',
+        'netcore_change_password(text,text,text)'
+    ] LOOP
+        SELECT p.prosecdef, own.rolname, own.rolbypassrls, p.proconfig
+          INTO is_definer, owner_name, owner_bypass, config
+        FROM pg_proc p
+        JOIN pg_roles own ON own.oid = p.proowner
+        WHERE p.oid = ('public.' || fn)::regprocedure;
+        IF NOT FOUND THEN RAISE EXCEPTION 'missing auth function %', fn; END IF;
+        IF NOT is_definer THEN RAISE EXCEPTION '% is not SECURITY DEFINER', fn; END IF;
+        IF owner_name <> 'netcore_auth' THEN
+            RAISE EXCEPTION '% is owned by %, expected netcore_auth', fn, owner_name;
+        END IF;
+        IF NOT owner_bypass THEN
+            RAISE EXCEPTION 'owner of % does not bypass RLS', fn;
+        END IF;
+        IF config IS NULL OR NOT ('search_path=pg_catalog' = ANY (config)) THEN
+            RAISE EXCEPTION '% does not pin search_path', fn;
+        END IF;
+        IF NOT has_function_privilege('netcore_app', ('public.' || fn)::regprocedure, 'EXECUTE') THEN
+            RAISE EXCEPTION 'netcore_app cannot execute %', fn;
+        END IF;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_proc p
+            CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+            WHERE p.oid = ('public.' || fn)::regprocedure AND a.grantee = 0
+        ) THEN
+            RAISE EXCEPTION 'PUBLIC can execute %', fn;
+        END IF;
+    END LOOP;
+
+    -- Token authentication resolves a business session and a platform session
+    -- with no tenant set. Platform users are invisible to netcore_app's own
+    -- SELECTs, so only the definer path can reach them.
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-a') a
+    WHERE a.session_id = 'ses-a' AND a.user_id = 'usr-a'
+      AND a.username = 'alice' AND a.role = 'business_owner' AND a.active;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_authenticate did not resolve business session hash-a'; END IF;
+
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-platform') a
+    WHERE a.session_id = 'ses-platform' AND a.user_id = 'usr-platform'
+      AND a.username = 'owner' AND a.role = 'platform_owner' AND a.active;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_authenticate did not resolve the platform session'; END IF;
+
+    SELECT count(*) INTO n
+    FROM public.netcore_login_lookup('owner') u
+    WHERE u.id = 'usr-platform' AND u.business_id IS NULL AND u.role = 'platform_owner';
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_login_lookup did not resolve the platform owner'; END IF;
+
+    SELECT count(*) INTO n
+    FROM public.netcore_user_by_id('usr-b') u
+    WHERE u.username = 'bob' AND u.active;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_user_by_id did not resolve usr-b'; END IF;
+
+    -- Session writes work through the definer path. A session may not claim a
+    -- business other than its user's, and an unknown user is refused.
+    PERFORM public.netcore_create_session('ses-auth', 'biz-a', 'usr-a', 'hash-auth', 9999999998, '127.0.0.1');
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-auth') a
+    WHERE a.session_id = 'ses-auth' AND NOT a.revoked;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_create_session did not persist a readable session'; END IF;
+
+    BEGIN
+        PERFORM public.netcore_create_session('ses-bad', 'biz-b', 'usr-a', 'hash-bad', 9999999998, '127.0.0.1');
+        RAISE EXCEPTION 'netcore_create_session accepted a session for another business';
+    EXCEPTION WHEN check_violation THEN
+        NULL; -- expected
+    END;
+
+    BEGIN
+        PERFORM public.netcore_create_session('ses-ghost', NULL, 'usr-missing', 'hash-ghost', 9999999998, '127.0.0.1');
+        RAISE EXCEPTION 'netcore_create_session accepted an unknown user';
+    EXCEPTION WHEN foreign_key_violation THEN
+        NULL; -- expected
+    END;
+
+    PERFORM public.netcore_touch_login('usr-a');
+
+    PERFORM public.netcore_revoke_session('ses-auth');
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-auth') a
+    WHERE a.revoked;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_revoke_session did not revoke ses-auth'; END IF;
+
+    -- Password change keeps the caller's session and revokes the others.
+    PERFORM public.netcore_create_session('ses-drop', 'biz-a', 'usr-a', 'hash-drop', 9999999998, '127.0.0.1');
+    PERFORM public.netcore_change_password('usr-a', 'new-hash', 'ses-a');
+    IF public.netcore_password_hash('usr-a') <> 'new-hash' THEN
+        RAISE EXCEPTION 'netcore_password_hash did not see the new hash';
+    END IF;
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-a') a
+    WHERE NOT a.revoked;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_change_password revoked the kept session'; END IF;
+    SELECT count(*) INTO n
+    FROM public.netcore_authenticate('hash-drop') a
+    WHERE a.revoked;
+    IF n <> 1 THEN RAISE EXCEPTION 'netcore_change_password did not revoke the other session'; END IF;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Platform role: BYPASSRLS sees every tenant.
 -- ---------------------------------------------------------------------------
 RESET ROLE;
@@ -288,8 +414,14 @@ BEGIN
     SELECT count(*) INTO n FROM users;
     IF n <> 3 THEN RAISE EXCEPTION 'platform sees % users, expected 3', n; END IF;
 
+    -- Three seeded sessions plus ses-auth and ses-drop created by the
+    -- authentication-function block.
     SELECT count(*) INTO n FROM sessions;
-    IF n <> 3 THEN RAISE EXCEPTION 'platform sees % sessions, expected 3', n; END IF;
+    IF n <> 5 THEN RAISE EXCEPTION 'platform sees % sessions, expected 5', n; END IF;
+
+    IF (SELECT last_login_at FROM users WHERE id = 'usr-a') IS NULL THEN
+        RAISE EXCEPTION 'netcore_touch_login did not update last_login_at';
+    END IF;
 
     SELECT count(*) INTO n FROM licenses;
     IF n <> 2 THEN RAISE EXCEPTION 'platform sees % licences, expected 2', n; END IF;

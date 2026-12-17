@@ -1,8 +1,8 @@
 # NetCore Central — PostgreSQL schema and RLS test.
 #
 # Creates a throwaway cluster with the official PostgreSQL binaries, applies
-# 0001_init.postgres.sql, creates the two service roles, then runs the RLS
-# assertion suite. The suite rolls itself back; the cluster is deleted at the
+# every migration under database/migrations/central, bootstraps the roles,
+# then runs the RLS assertion suite. The suite rolls itself back; the cluster is deleted at the
 # end unless -KeepData is set.
 #
 # This proves the database layer only. netcore-central serves its whole API
@@ -30,10 +30,12 @@ foreach ($exe in @($initdb, $pgctl, $psql, $createdb)) {
 }
 
 $repo = Split-Path -Parent $PSScriptRoot
-$migration = Join-Path $repo "database\migrations\central\0001_init.postgres.sql"
+$migrations = @(Get-ChildItem (Join-Path $repo "database\migrations\central") -Filter "*.postgres.sql" |
+    Sort-Object Name | ForEach-Object { $_.FullName })
+if ($migrations.Count -eq 0) { throw "no Central migrations found" }
 $bootstrap = Join-Path $repo "database\tests\postgres_bootstrap.sql"
 $suite = Join-Path $repo "database\tests\postgres_rls.sql"
-foreach ($f in @($migration, $bootstrap, $suite)) {
+foreach ($f in @($migrations) + @($bootstrap, $suite)) {
     if (-not (Test-Path $f)) { throw "SQL file not found: $f" }
 }
 
@@ -90,21 +92,23 @@ try {
     if ($r.Code -ne 0) { throw "createdb failed (exit $($r.Code)):`n$($r.Output)" }
     "database created       ok  netcore_test"
 
-    $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$Port", "-U", "postgres",
-        "-d", "netcore_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
-    if ($r.Code -ne 0) { throw "schema migration failed (exit $($r.Code)):`n$($r.Output)" }
-    "schema applied         ok  $(Split-Path -Leaf $migration)"
+    foreach ($migration in $migrations) {
+        $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$Port", "-U", "postgres",
+            "-d", "netcore_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", $migration)
+        if ($r.Code -ne 0) { throw "schema migration failed on $(Split-Path -Leaf $migration) (exit $($r.Code)):`n$($r.Output)" }
+        "schema applied         ok  $(Split-Path -Leaf $migration)"
+    }
 
     $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$Port", "-U", "postgres",
         "-d", "netcore_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", $bootstrap)
     if ($r.Code -ne 0) { throw "role bootstrap failed (exit $($r.Code)):`n$($r.Output)" }
-    "roles and grants       ok  netcore_app, netcore_platform (BYPASSRLS)"
+    "roles and grants       ok  netcore_app, netcore_platform, netcore_auth (definer)"
 
     $r = Invoke-Native $psql @("-h", "127.0.0.1", "-p", "$Port", "-U", "postgres",
         "-d", "netcore_test", "-v", "ON_ERROR_STOP=1", "-q", "-f", $suite)
     if ($r.Code -ne 0) { throw "RLS suite failed (exit $($r.Code)):`n$($r.Output)" }
     if ($r.Output.Trim()) { $r.Output.Trim() }
-    "RLS suite              ok  scoped reads, blocked writes, per-tenant idempotency, composite FKs"
+    "RLS suite              ok  scoped reads, blocked writes, per-tenant idempotency, composite FKs, definer auth"
 }
 catch {
     $failed = $true

@@ -2,13 +2,14 @@
 //!
 //! Connection, schema application, owner seeding, authentication, users,
 //! platform operations, plans, licences and billing. The service holds two
-//! connections. The platform connection logs in as the `BYPASSRLS` role: that
-//! is required to authenticate a session before its tenant is known and to
-//! serve platform staff. The tenant connection switches to `netcore_app`, the
-//! role row-level security is written for, and every business-scoped query
-//! runs inside a transaction that sets `netcore.business_id` first. The
-//! setting is transaction-local, so it cannot leak into the next request on
-//! the shared connection.
+//! connections. The platform connection logs in as the `BYPASSRLS` role and
+//! serves platform staff operations. Authentication runs on the tenant
+//! connection as `netcore_app` through narrow `SECURITY DEFINER` functions
+//! owned by `netcore_auth`: a session must be resolved before its tenant is
+//! known, and an unscoped `netcore_app` sees zero rows in `users` and
+//! `sessions`. Every business-scoped query runs inside a transaction that
+//! sets `netcore.business_id` first. The setting is transaction-local, so it
+//! cannot leak into the next request on the shared connection.
 
 use std::sync::Arc;
 
@@ -21,6 +22,22 @@ use crate::CentralError;
 
 pub const PG_SCHEMA: &str =
     include_str!("../../../../database/migrations/central/0001_init.postgres.sql");
+pub const PG_AUTH_SCHEMA: &str =
+    include_str!("../../../../database/migrations/central/0002_auth_functions.postgres.sql");
+
+/// The authentication entry points the service calls on the tenant
+/// connection. `postgres_bootstrap.sql` owns them as `netcore_auth` and
+/// grants EXECUTE to `netcore_app`.
+const AUTH_FUNCTIONS: [&str; 8] = [
+    "netcore_authenticate(text)",
+    "netcore_user_by_id(text)",
+    "netcore_login_lookup(text)",
+    "netcore_create_session(text,text,text,text,bigint,text)",
+    "netcore_touch_login(text)",
+    "netcore_revoke_session(text)",
+    "netcore_password_hash(text)",
+    "netcore_change_password(text,text,text)",
+];
 
 /// Number of retries when the database is still starting. A failed connection
 /// after this many attempts fails startup; there is no silent fallback.
@@ -79,6 +96,34 @@ impl PgDb {
                 "tenant connection runs as '{current}', expected netcore_app"
             )));
         }
+        // Authentication runs as netcore_app through SECURITY DEFINER
+        // functions owned by netcore_auth. Fail startup when they are absent
+        // or not executable rather than failing the first sign-in.
+        let functions: Vec<String> = AUTH_FUNCTIONS.iter().map(|f| f.to_string()).collect();
+        let ready: i64 = tenant
+            .query_one(
+                "SELECT count(*)
+                 FROM unnest($1::text[]) AS f(signature)
+                 WHERE CASE
+                     WHEN to_regprocedure('public.' || f.signature) IS NULL THEN false
+                     ELSE has_function_privilege(
+                         current_user,
+                         to_regprocedure('public.' || f.signature),
+                         'EXECUTE')
+                 END",
+                &[&functions.as_slice()],
+            )
+            .await
+            .map(|r| r.get(0))
+            .map_err(|e| CentralError::Config(format!("auth function check failed: {e}")))?;
+        if ready != AUTH_FUNCTIONS.len() as i64 {
+            return Err(CentralError::Config(
+                "authentication functions are not installed: apply \
+                 database/migrations/central/0002_auth_functions.postgres.sql and \
+                 database/tests/postgres_bootstrap.sql"
+                    .into(),
+            ));
+        }
         Ok(Self {
             client: Arc::new(Mutex::new(client)),
             tenant: Arc::new(Mutex::new(tenant)),
@@ -91,6 +136,7 @@ impl PgDb {
     pub async fn apply_schema(&self) -> Result<(), CentralError> {
         let client = self.client.lock().await;
         client.batch_execute(PG_SCHEMA).await?;
+        client.batch_execute(PG_AUTH_SCHEMA).await?;
         Ok(())
     }
 
@@ -117,12 +163,15 @@ impl PgDb {
         Ok(true)
     }
 
+    /// Login lookup through the `netcore_auth` definer function, on the
+    /// connection that runs as `netcore_app`. The caller runs before any
+    /// tenant is known, so row-level security itself would return nothing.
     pub async fn login_user(&self, username: &str) -> Result<Option<LoginRow>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         let row = client
             .query_opt(
                 "SELECT id, business_id, password_hash, role, active
-                 FROM users WHERE username = $1",
+                 FROM public.netcore_login_lookup($1)",
                 &[&username],
             )
             .await?;
@@ -145,12 +194,10 @@ impl PgDb {
         expires_at: i64,
         ip: &str,
     ) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         client
             .execute(
-                "INSERT INTO sessions
-                 (id, business_id, user_id, token_hash, expires_at, revoked, created_at, ip)
-                 VALUES ($1, $2, $3, $4, $5, FALSE, now(), $6)",
+                "SELECT public.netcore_create_session($1, $2, $3, $4, $5, $6)",
                 &[&id, &business_id, &user_id, &token_hash, &expires_at, &ip],
             )
             .await?;
@@ -158,23 +205,17 @@ impl PgDb {
     }
 
     pub async fn touch_login(&self, user_id: &str) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         client
-            .execute(
-                "UPDATE users SET last_login_at = now() WHERE id = $1",
-                &[&user_id],
-            )
+            .execute("SELECT public.netcore_touch_login($1)", &[&user_id])
             .await?;
         Ok(())
     }
 
     pub async fn revoke_session(&self, session_id: &str) -> Result<(), CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         client
-            .execute(
-                "UPDATE sessions SET revoked = TRUE WHERE id = $1",
-                &[&session_id],
-            )
+            .execute("SELECT public.netcore_revoke_session($1)", &[&session_id])
             .await?;
         Ok(())
     }
@@ -196,32 +237,29 @@ impl PgDb {
     }
 
     pub async fn password_hash(&self, user_id: &str) -> Result<Option<String>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         let row = client
-            .query_opt("SELECT password_hash FROM users WHERE id = $1", &[&user_id])
+            .query_one("SELECT public.netcore_password_hash($1)", &[&user_id])
             .await?;
-        Ok(row.map(|r| r.get(0)))
+        let hash: Option<String> = row.get(0);
+        Ok(hash)
     }
 
+    /// Change a password and revoke that user's other sessions in the same
+    /// definer call, so the pair commits or rolls back together.
     pub async fn change_password(
         &self,
         user_id: &str,
         new_hash: &str,
         keep_session_id: &str,
     ) -> Result<(), CentralError> {
-        let mut client = self.client.lock().await;
-        let tx = client.transaction().await?;
-        tx.execute(
-            "UPDATE users SET password_hash = $1 WHERE id = $2",
-            &[&new_hash, &user_id],
-        )
-        .await?;
-        tx.execute(
-            "UPDATE sessions SET revoked = TRUE WHERE user_id = $1 AND id <> $2",
-            &[&user_id, &keep_session_id],
-        )
-        .await?;
-        tx.commit().await?;
+        let client = self.tenant.lock().await;
+        client
+            .execute(
+                "SELECT public.netcore_change_password($1, $2, $3)",
+                &[&user_id, &new_hash, &keep_session_id],
+            )
+            .await?;
         Ok(())
     }
 
@@ -435,11 +473,11 @@ impl PgDb {
         &self,
         token_hash: &str,
     ) -> Result<Option<(String, String, i64, bool)>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         let row = client
             .query_opt(
-                "SELECT id, user_id, expires_at, revoked
-                 FROM sessions WHERE token_hash = $1",
+                "SELECT session_id, user_id, expires_at, revoked
+                 FROM public.netcore_authenticate($1)",
                 &[&token_hash],
             )
             .await?;
@@ -450,10 +488,10 @@ impl PgDb {
         &self,
         user_id: &str,
     ) -> Result<Option<(String, String, bool)>, CentralError> {
-        let client = self.client.lock().await;
+        let client = self.tenant.lock().await;
         let row = client
             .query_opt(
-                "SELECT username, role, active FROM users WHERE id = $1",
+                "SELECT username, role, active FROM public.netcore_user_by_id($1)",
                 &[&user_id],
             )
             .await?;
