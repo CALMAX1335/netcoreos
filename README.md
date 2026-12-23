@@ -66,7 +66,10 @@ manager's agent client (`netcore-manager-core`) against a real agent: health,
 login, status, licence, logout and refusal of the revoked token.
 `smoke-manager-ui.ps1` drives the built Manager window over WebView2 remote
 debugging against a real agent: add router, probe, sign-in, status, licence,
-theme, sign-out and remove. Two database tests use throwaway clusters too:
+theme, sign-out and remove. `test-manager-installer.ps1` installs the
+Manager's NSIS installer silently, launches the installed app once,
+uninstalls silently and fails on any residue (files, registry keys, WebView2
+profile or shortcuts). Two database tests use throwaway clusters too:
 `test-postgres-rls.ps1` (schema, role bootstrap and the RLS and
 definer-function suites) and `test-central-tls-pool.ps1` (verified TLS,
 per-role connection pools and their startup refusals, with `NETCORE_DEV`

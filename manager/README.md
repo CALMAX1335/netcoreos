@@ -21,6 +21,7 @@ scripts/make-manager-icons.ps1   Renders the manager icons from the mark
 scripts/smoke-manager-core.ps1   Drives the core client against a real agent
 scripts/smoke-manager-ui.ps1     Drives the real window against a real agent
 scripts/manager-ui-driver.mjs    CDP driver used by the UI smoke
+scripts/test-manager-installer.ps1  Silent install/uninstall residue test
 ```
 
 The core logic lives in the Rust workspace
@@ -117,6 +118,21 @@ come from the product name. The installer produced on this host is **unsigned**
 (no code-signing certificate). `WebView2Loader.dll` sits beside the exe in the
 target directory and the installer bundles it.
 
+The installer carries an NSIS hook, `src-tauri/nsis-hooks.nsh`, wired through
+`bundle.windows.nsis.installerHooks`. On uninstall it removes the
+install-path key (`HKCU\Software\netcore\NetCore OS Manager`, pruning the
+empty `netcore` parent) and the WebView2 profile
+(`%LOCALAPPDATA%\os.netcore.manager`); it skips that cleanup when the
+uninstaller runs with `/UPDATE`, so an upgrade keeps its data. The router
+list in `%APPDATA%\os.netcore.manager` is left to the installer's
+"Delete app data" option.
+
+`scripts\test-manager-installer.ps1 -Installer <setup.exe>` installs with
+`/S`, checks the files, Add/Remove entry, install-path key and shortcuts,
+launches the installed app once to create its profile, uninstalls with `/S`
+and fails if any of that remains. It refuses to run unless the baseline is
+clean.
+
 The icons under `manager\src-tauri\icons\` are generated, not hand-kept:
 
 ```powershell
@@ -165,8 +181,15 @@ present) the core crate is built, linted and tested in the backend workspace,
 the UI typechecks and builds, and the Tauri shell compiles, links and runs
 under the Tauri CLI 2.13.1. `npm.cmd run desktop:build -- --debug` produced
 both the custom-protocol `netcore-manager.exe` (UI embedded) and the NSIS
-installer (unsigned). `scripts\smoke-manager-ui.ps1` passes end to end
-against a real `netcore-agent.exe`. A release-profile build and code signing
-have not been done; the installer has not been tried on a clean Windows
-machine or against a hardware router. See `DEVELOPMENT-STATUS.md` for the
-exact state.
+installer (unsigned, 27,991,217 bytes, SHA-256
+`754703DDC8D58C51B0C195F04AB7CF659D0FA48FE8117EE2B5DC9C26F264D6C0`).
+`scripts\test-manager-installer.ps1` passes on the rebuilt installer from a
+clean baseline: silent install, installed launch creating the WebView2
+profile, silent uninstall exit 0 and no residue (install directory,
+Add/Remove key, install-path key, `netcore` parent key, WebView2 profile,
+shortcuts, roaming data). `scripts\smoke-manager-ui.ps1` passes end to end
+against a real `netcore-agent.exe`, both on the target build and on the
+installed exe (followed by silent uninstall with no residue). A
+release-profile build and code signing have not been done; the installer
+has not been tried on a clean Windows machine or against a hardware router.
+See `DEVELOPMENT-STATUS.md` for the exact state.

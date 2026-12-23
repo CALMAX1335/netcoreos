@@ -34,6 +34,11 @@
       "icons/icon.ico"
     ],
     "shortDescription": "Manage NetCore OS routers",
-    "longDescription": "The NetCore OS Manager keeps a local list of routers, checks that they are reachable, shows system status and licence state, and opens the full router console."
+    "longDescription": "The NetCore OS Manager keeps a local list of routers, checks that they are reachable, shows system status and licence state, and opens the full router console.",
+    "windows": {
+      "nsis": {
+        "installerHooks": "./nsis-hooks.nsh"
+      }
+    }
   }
 }

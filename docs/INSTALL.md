@@ -384,6 +384,18 @@ dropped. Usernames and passwords are used only for the sign-in call; session
 tokens live in the Tauri process memory, are never written to disk and
 disappear when the app exits. See `manager/README.md`.
 
+Uninstalling removes the install directory, the Add/Remove entry and
+shortcuts. `manager/src-tauri/nsis-hooks.nsh`, wired through
+`bundle.windows.nsis.installerHooks`, also removes the install-path
+registry key `HKCU\Software\netcore\NetCore OS Manager` (pruning
+`HKCU\Software\netcore` when empty) and the WebView2 profile
+`%LOCALAPPDATA%\os.netcore.manager`; that cleanup is skipped when the
+uninstaller runs with `/UPDATE`, so an upgrade keeps its data. The router
+list in `%APPDATA%\os.netcore.manager` is removed only when the installer's
+"Delete app data" option is chosen. `scripts\test-manager-installer.ps1`
+verifies silent install, the installed app's profile, silent uninstall and
+the absence of residue on a clean baseline.
+
 ## 7. CLI
 
 ```bash
