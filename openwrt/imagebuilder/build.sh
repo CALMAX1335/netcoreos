@@ -28,6 +28,7 @@ esac
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 need tar
 need zstd
+need tr
 need make
 if command -v curl >/dev/null 2>&1; then
   FETCH="curl -fsSL -o"
@@ -37,7 +38,8 @@ else
   die "need curl or wget"
 fi
 
-ARCHIVE="openwrt-imagebuilder-${VERSION}-${TARGET//\//-}.Linux-x86_64.tar.zst"
+TARGET_SLUG="$(printf '%s' "$TARGET" | tr '/' '-')"
+ARCHIVE="openwrt-imagebuilder-${VERSION}-${TARGET_SLUG}.Linux-x86_64.tar.zst"
 URL="https://downloads.openwrt.org/releases/${VERSION}/targets/${TARGET}/${ARCHIVE}"
 
 mkdir -p "$WORK" "$DIST"
