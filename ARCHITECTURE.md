@@ -9,7 +9,7 @@ Anything not built is named as such; `DEVELOPMENT-STATUS.md` is the ledger.
 
 | Product | Code | State |
 |---|---|---|
-| NetCore OS Router | `backend/crates/netcore-agent`, `openwrt/` | source complete, builds and passes tests on Windows; the musl cross-build is wired in CI but has not run here; not booted on hardware |
+| NetCore OS Router | `backend/crates/netcore-agent`, `openwrt/` | source complete, builds and passes tests on Windows; the musl cross-build is wired into the manual `image` workflow, which has not run yet; not booted on hardware |
 | NetCore Console | `web/` | source complete; Vite build |
 | NetCore Central | `backend/crates/netcore-central` | source complete; PostgreSQL schema, not deployed |
 | NetCore CLI | `backend/crates/netcore-cli` | source complete |
@@ -184,8 +184,8 @@ refuses to run on anything but Linux and refuses to build if the agent binary
 is missing or not an ELF.
 
 No image exists in this tree. The CI workflow
-(`.github/workflows/image.yml`) builds one on a Linux runner and verifies
-gzip integrity; it does not boot it.
+(`.github/workflows/image.yml`, manual trigger) builds one on a Linux runner
+and verifies gzip integrity; it has not run yet and does not boot it.
 
 ## 8. Security model
 
@@ -206,7 +206,8 @@ Gaps, stated rather than papered over:
 - Central's database TLS and per-role pools are proven on a throwaway cluster
   (`scripts/test-central-tls-pool.ps1`), including pool growth under a held
   table lock; pool sizing under sustained production load is untested.
-- The `postgres:18` CI job is written but has never run here.
+- The manual `image` workflow has not run yet; CI run #1 passed all six jobs
+  in `.github/workflows/ci.yml`.
 - The update client (signed manifests) is a stub: `/updates/check` returns
   501.
 - MFA columns exist in the schema; no MFA flow is implemented.

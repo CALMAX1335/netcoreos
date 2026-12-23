@@ -11,6 +11,7 @@ not built, tested, or booted, it says so.
 | Unit tests | `cargo test --workspace` — 81 passed, 0 failed: 42 core, 15 api, 5 agent, 4 central, 15 manager-core |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
+| GitHub Actions CI | Repository pushed to `github.com/CALMAX1335/netcoreos`; run #1 (`51272419037`) on `872b5b1` against hosted `ubuntu-24.04` concluded `success`: `rust` 81s, `web` 22s, `manager` 21s, `schema` 17s, `postgres` 18s, `console` 135s. All six jobs green (`https://github.com/CALMAX1335/netcoreos/actions/runs/51272419037`) |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
 | Central gate on PostgreSQL | `scripts/smoke-central-pg.ps1` against the built binary on a throwaway PostgreSQL 18.1 cluster: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature. Also proves the public-key shape (ed25519, 64 hex), business detail returns `licence=professional subscriptions=1`, dashboard totals (`mrr=250000 outstanding=4000`), a settings write/read round-trip, a support ticket body read and resolution, and a cross-tenant ticket read refused 404 |
 | End-to-end licence chain | `scripts/smoke-e2e.ps1`: Central signs a Professional licence, the agent starts with `NETCORE_LICENSE_FILE` and `NETCORE_LICENSE_PUBKEY`, verifies the signature offline, and reports edition `professional` with 13 modules. No online check. |
@@ -53,14 +54,6 @@ not built, tested, or booted, it says so.
   taken from a real router has not been done.
 - Linux system adapter: compiled, never executed. Only the mock adapter has
   served requests on this host.
-- PostgreSQL CI jobs: `.github/workflows/ci.yml` has a `postgres` job that
-  applies the schema and runs the RLS suite against a `postgres:18` service,
-  a `console` job that provisions a `postgres:18` service, creates a
-  separate database per Playwright suite with the schema and role bootstrap,
-  and runs both browser suites with `NETCORE_CENTRAL_DATABASE_URL`, and a
-  `manager` job that runs `npm ci`, `npm run typecheck` and `npm run build`
-  in `manager/ui`. None of these jobs has executed on a runner yet; the
-  local Windows runs are the evidence above.
 - Central in production conditions: verified TLS and per-role connection pools
   are proven on a throwaway cluster (`scripts/test-central-tls-pool.ps1`), and
   production mode (`NETCORE_DEV` unset) refuses database URLs without
@@ -79,14 +72,12 @@ not built, tested, or booted, it says so.
 
 ## Not built
 
-- No bootable image exists in this tree. The ImageBuilder script and CI
-  workflow are written; neither has run.
+- No bootable image exists in this tree. The ImageBuilder script and the
+  manual `image` workflow are written; neither has run yet.
 - Signed or release-profile Windows manager installer: only the `--debug`
   NSIS installer exists; it is unsigned (no code-signing certificate), and
   `npm.cmd run desktop:build` without `--debug` has not been run on this
   2-core host.
-- CI: the `postgres:18` and `console` jobs are written but have never run on a
-  runner.
 - Hardware throughput and long-run stability: untested, no target device.
 
 ## Blocked on this host — with the reason
@@ -131,12 +122,13 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Run the `postgres`, `console` and `manager` CI jobs (RLS, both Playwright
-   suites, manager UI build) on a Linux runner and record the first green
-   result. No remote is configured here, so the jobs are written and not yet
-   executed.
-2. Run the image workflow on a Linux runner, boot the result, and record the
-   checksum and boot log here.
-3. Sign the Windows manager installer with a code-signing certificate, run a
-   release-profile build, and drive the installed app on a clean Windows
+1. Run the manual `image` workflow on GitHub Actions, download the image
+   artifact, record its checksum, then boot it on Linux/QEMU or hardware and
+   record the boot log here. The workflow verifies structure only; it does
+   not boot the image.
+2. Add an NSIS uninstall hook to remove the leftover install-path registry
+   key and WebView2 profile on uninstall; verify silent install/uninstall
+   leaves no residue.
+3. Run a release-profile Windows manager build, sign the installer with a
+   code-signing certificate, and drive the installed app on a clean Windows
    machine against a LAN router.

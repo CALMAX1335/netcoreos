@@ -137,7 +137,7 @@ the GNU toolchain against the WebView2 runtime already present).
 
 | Missing | Blocks | Next action |
 |---|---|---|
-| Linux build host or CI | ISO/IMG | Provision the host above, or enable Actions |
+| Linux boot host (Actions runner active) | ISO/IMG boot verification | Run the manual `image` workflow on GitHub Actions, then boot the artifact on a Linux/QEMU host or hardware |
 | Code-signing certificate | signed Manager installer and updates | Provision a certificate; sign the NSIS installer on a build machine |
 | Clean Windows VM / LAN router | installed-app verification | Install the unsigned installer on a clean VM and drive it against a real router |
 | QEMU + OVMF | boot test | Install on the Linux host; run `tests/installer/boot-test.sh` |

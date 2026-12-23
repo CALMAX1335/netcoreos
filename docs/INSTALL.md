@@ -192,8 +192,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-central-tls
   -OpenSsl C:\path\to\openssl.exe
 ```
 
-Remaining limits: pool sizing under real load is untested, and the CI jobs
-have not run here. See `docs/CENTRAL-POSTGRES-PORT.md`.
+Remaining limits: pool sizing under real load is untested, and the manual
+`image` workflow has not run yet. CI run #1 on GitHub Actions passed all six
+jobs. See `docs/CENTRAL-POSTGRES-PORT.md`.
 
 To prove the full commercial chain — Central signs, the router verifies
 offline, paid modules unlock, the CLI operates the router — run:
