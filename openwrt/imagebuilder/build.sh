@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build a NetCore OS image with the OpenWrt ImageBuilder.
 #
-# Requires: Linux x86_64 host, curl or wget, tar, ~4 GB free disk.
+# Requires: Linux x86_64 host, curl or wget, tar, zstd, ~4 GB free disk.
 # The ImageBuilder is pinned; override with OPENWRT_VERSION.
 #
 # Nothing here pretends to have run on Windows. If you are on Windows, run this
@@ -27,6 +27,7 @@ esac
 
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 need tar
+need zstd
 need make
 if command -v curl >/dev/null 2>&1; then
   FETCH="curl -fsSL -o"
@@ -36,7 +37,7 @@ else
   die "need curl or wget"
 fi
 
-ARCHIVE="openwrt-imagebuilder-${VERSION}-${TARGET//\//-}.Linux-x86_64.tar.xz"
+ARCHIVE="openwrt-imagebuilder-${VERSION}-${TARGET//\//-}.Linux-x86_64.tar.zst"
 URL="https://downloads.openwrt.org/releases/${VERSION}/targets/${TARGET}/${ARCHIVE}"
 
 mkdir -p "$WORK" "$DIST"
@@ -56,7 +57,7 @@ fi
 say "extracting"
 rm -rf "$WORK/imagebuilder"
 mkdir -p "$WORK/imagebuilder"
-tar -xJf "$WORK/$ARCHIVE" -C "$WORK/imagebuilder" --strip-components=1
+tar --zstd -xf "$WORK/$ARCHIVE" -C "$WORK/imagebuilder" --strip-components=1
 
 cd "$WORK/imagebuilder"
 
