@@ -13,7 +13,7 @@ Anything not built is named as such; `DEVELOPMENT-STATUS.md` is the ledger.
 | NetCore Console | `web/` | source complete; Vite build |
 | NetCore Central | `backend/crates/netcore-central` | source complete; PostgreSQL schema, not deployed |
 | NetCore CLI | `backend/crates/netcore-cli` | source complete |
-| NetCore OS Manager (Windows) | — | not written; installer build blocked on this host |
+| NetCore OS Manager (Windows) | `manager/` (Tauri 2 shell, React UI), `backend/crates/netcore-manager-core` | source complete; core crate built and tested in the workspace; UI and Tauri shell built with the GNU Rust host and WebView2; debug NSIS installer produced (unsigned); not tested on a clean machine or against a hardware router |
 
 The shared contract is two things:
 

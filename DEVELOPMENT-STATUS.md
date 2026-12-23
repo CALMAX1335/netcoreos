@@ -1,6 +1,6 @@
 # Development status
 
-Last updated: 2026-12-17. This file is the honest ledger. If something is
+Last updated: 2026-12-23. This file is the honest ledger. If something is
 not built, tested, or booted, it says so.
 
 ## Verified working
@@ -8,7 +8,7 @@ not built, tested, or booted, it says so.
 | Area | Evidence |
 | --- | --- |
 | Rust workspace builds | `cargo build --workspace` finished; `netcore-agent.exe`, `netcore-central.exe`, `netcore.exe` produced |
-| Unit tests | `cargo test --workspace` — 66 passed, 0 failed: 42 core, 15 api, 5 agent, 4 central |
+| Unit tests | `cargo test --workspace` — 81 passed, 0 failed: 42 core, 15 api, 5 agent, 4 central, 15 manager-core |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
@@ -30,6 +30,10 @@ not built, tested, or booted, it says so.
 | Phase 7 gate (SQLite removed from Central) | After the deletion and the `netcore-api` `sqlite` feature gate: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` 66 passed (42 core, 15 api, 5 agent, 4 central), `cargo tree -p netcore-central` does not mention `rusqlite`, and Central was built alone so its binary links no SQLite. `scripts/smoke-central-pg.ps1 -Playwright -Paid` green on PostgreSQL 18.1: full HTTP surface with the direct psql RLS proof, `e2e:central` 1 passed, `e2e:paid` 1 passed. `scripts/smoke-e2e.ps1` green on its own throwaway cluster: Central reports `database=postgres`, licence verified offline, CLI payment and backup, hotspot created under the paid licence. Harness fix: `smoke-central-pg.ps1` invokes npm through a helper so a native stderr line cannot abort the gate under the Stop preference; only the exit code is judged |
 | Definer authentication (post-port hardening) | Login, session resolution, logout and password change run on the tenant connection as `netcore_app` through eight `SECURITY DEFINER` functions in `database/migrations/central/0002_auth_functions.postgres.sql`, owned by `netcore_auth` (`NOLOGIN`, `BYPASSRLS`), `search_path` pinned to `pg_catalog`, `EXECUTE` revoked from `PUBLIC` and granted only to `netcore_app` by `postgres_bootstrap.sql`. `PgDb` calls them on the tenant connection; the platform connection serves no authentication query. `PgDb::connect` verifies all eight resolve and are executable by `netcore_app` and fails startup otherwise; `apply_schema` applies 0002 after 0001. All harnesses (`test-postgres-rls`, `smoke-central-pg`, `smoke-e2e`) and both CI jobs now apply every `database/migrations/central/*.postgres.sql` in name order before the bootstrap. Gate: RLS suite green (metadata, ownership, `search_path`, privileges, unscoped authenticate/login/user/password/session behaviour, cross-business session refused, password change keeps only the caller's session); fmt clean, clippy `-D warnings` clean, 66 tests pass; a missing definer grant refuses startup with the explicit config message (checked by revoking `EXECUTE` on `netcore_authenticate`). Final binary: `smoke-e2e.ps1` green; `smoke-central-pg.ps1 -Playwright -Paid` green on PostgreSQL 18.1 before a CASE-only rewrite of the startup probe (`e2e:central` 1 passed 1.3m, `e2e:paid` 1 passed 37.6s); after that rewrite the HTTP surface and `e2e:central` passed (2.4m) in the combined run, `e2e:paid` hit its 90s timeout at the payment click while host load stretched browser steps, and passed standalone against a fresh PostgreSQL database (1 passed, 1.2m). Two browser timeouts during the gate runs were host-load stalls (90s page creation; 90s budget consumed), not API errors: every API call returned 200 |
 | Database TLS and per-role pools | `PgDb` holds two `deadpool-postgres` pools (platform and tenant), sized by `NETCORE_CENTRAL_DB_POOL_SIZE` (default 8, 1..=64), waiting up to `NETCORE_CENTRAL_DB_POOL_TIMEOUT` seconds for a free connection (default 30). Tenant connections run `SET ROLE netcore_app` as they are created unless `NETCORE_CENTRAL_APP_DATABASE_URL` supplies a `netcore_app` login. Transport is rustls (`tokio-postgres-rustls`, ring): roots are the bundled Mozilla set plus `NETCORE_CENTRAL_DATABASE_CA`; verification is always on. `sslmode` is `disable`, `prefer` (default) or `require`; outside `NETCORE_DEV=1` both URLs must set `sslmode=require` or startup fails. `scripts/test-central-tls-pool.ps1` on a throwaway PostgreSQL 18.1 cluster with `ssl = on` and a private OpenSSL CA: production startup with verified TLS (2/2 then 4/4 pooled connections at TLSv1.3); with requests held on an `ACCESS EXCLUSIVE` table lock the tenant pool opened a second connection (3 total: 1 platform + 2 tenant) and the platform pool opened a second (4 total: 2 + 2), and the blocked requests completed with 200 after the lock cleared; startup refused an unknown CA (`UnknownIssuer`), a missing CA file, a platform URL and an app URL without `sslmode=require`, pool size 0, pool timeout 0, and a server with `ssl = off` (`server does not support TLS`); `NETCORE_CENTRAL_APP_DATABASE_URL` had the tenant connection signed in as `netcore_app` (`pg_stat_activity`) with login and `me` working. Gate: `cargo fmt --all -- --check` clean, `cargo build -p netcore-central` OK, clippy `-D warnings` clean, `cargo test --workspace` 66 passed (42 core, 15 api, 5 agent, 4 central), `cargo tree -p netcore-central -i rusqlite` finds no package; `test-postgres-rls.ps1` green; `smoke-e2e.ps1` green; `Cargo.lock` adds only the pool/TLS crates (12 packages added, none removed); `smoke-central-pg.ps1 -Playwright -Paid` green on the pooled binary: HTTP surface green, `e2e:central` 1 passed (2.1m), `e2e:paid` 1 passed (1.8m) |
+| Windows manager core | `netcore-manager-core` is a workspace member (`backend/crates/netcore-manager-core`). It holds the router list store (`Manager`: `routers.json` `{version: 1, routers: [{id, name, base_url}]}`, temp-then-rename writes, corrupt files moved to `routers.corrupt-<unix>` with the warning kept, names and addresses only — no credentials) and the synchronous `AgentClient` over `ureq` for `GET /healthz`, `POST /api/v1/auth/login`, `GET /api/v1/system/status`, `GET /api/v1/system/license` and `POST /api/v1/auth/logout`. `normalize_base_url` accepts `http`/`https` hosts with an optional port and refuses embedded credentials, paths, queries, fragments and other schemes. 15 unit tests pass (`cargo test -p netcore-manager-core`), covering each request and response shape, the error envelope (`status`, `code`, `message`), unreachable-router transport errors, invalid JSON, and store add/remove/reload, duplicate addresses and quarantine; `cargo clippy -p netcore-manager-core --all-targets -- -D warnings` is clean and `cargo fmt --all -- --check` is clean. `scripts/smoke-manager-core.ps1` ran the `manager_probe` example against a real `netcore-agent.exe` (mock adapter, Community): health `NetCore OS 1.0.0`, login `admin` / `business_owner`, status `edition=community adapter=mock`, licence `edition=community features=5 signature_verified=false commercial_valid=true`, logout, and the revoked token refused with HTTP 401 |
+| Windows manager shell | `manager/src-tauri` is a detached Cargo package (empty `[workspace]`; `tauri 2.13.1`, `tauri-build 2.8.1`, `tauri-plugin-opener 2.7.3`, `wry 0.58.2`) holding the 1180×780 window config, the CSP (`default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:`), capability `core:default` + `opener:default` on window `main`, the NSIS bundle target and the generated icons. Nine commands: `list_routers`, `add_router`, `remove_router`, `probe_router`, `login`, `router_status`, `router_license`, `logout`, `open_console`. The router list lives in `app_config_dir()/routers.json`; session tokens stay in an in-process map, are removed on sign-out and dropped with the process; every `ureq` call runs on `tauri::async_runtime::spawn_blocking`. On this host (`x86_64-pc-windows-gnu`, no MSVC, WebView2 159.0.4402.78 present): `cargo check` exited 0 with no warnings; a dev `cargo build` linked a 64-bit Windows GUI exe (208,225,639 bytes) with one GNU-ld warning (`rsrc merge failure: multiple non-default manifests`, which the Tauri build also emits). `npm.cmd run desktop:build -- --debug` (Tauri CLI 2.13.1 from `manager/node_modules`, `CARGO_TARGET_DIR=D:\netcore-manager-target`) rebuilt `ui/dist`, relocked registry `wry 0.58.2`, linked the custom-protocol `netcore-manager.exe` in 7m42s and wrote the NSIS installer `NetCore OS Manager_1.0.0_x64-setup.exe` (27,999,100 bytes, 26.70 MiB, unsigned). The custom-protocol window loads `http://tauri.localhost/` from the embedded assets; CSP defect found and fixed: `default-src 'self'` blocked the webview's fetch to `http://ipc.localhost/list_routers` and Tauri fell back to postMessage with a console warning, so `connect-src 'self' ipc: http://ipc.localhost` was added — a CDP probe of the rebuilt exe shows no CSP violations or console errors |
+| Windows manager UI and icons | `manager/ui` (React 18, Vite 5, TypeScript, port 5175) typechecks and builds: `tsc --noEmit && vite build` — 34 modules, `dist/index.html` 0.40 kB, JS 154.78 kB (gzip 49.53), CSS 6.21 kB (gzip 1.91). Screens: router list with reachability dots, add form, sign-in form (username/password held only in form state), status cards (system, subscribers, money), licence card, confirm-before-remove, open console in the browser, light/dark themes on the shared palette. The UI calls the Tauri commands through `@tauri-apps/api` (`api.ts`); no URL is hard-coded and no token is stored. `scripts/make-manager-icons.ps1` redraws `branding/mark.svg` with System.Drawing and writes `32x32.png`, `128x128.png`, `128x128@2x.png` (256 px) and a 4-entry PNG `icon.ico` (16/32/48/256; 9,069 bytes, payload sizes match the header, loads in `System.Drawing.Icon`) |
+| Windows manager end-to-end and installer | `scripts/smoke-manager-ui.ps1` with `scripts/manager-ui-driver.mjs` starts a real `netcore-agent.exe` (mock adapter, Community) and the built manager with WebView2 remote debugging, then drives the real webview over the Chrome DevTools Protocol: empty state, add `Lab router`, reachability `reachable` + `health ok`, sign in as `admin`, status and licence panels (`Signed in as admin (business owner)`, `adapter mock`, `community`, `commercial valid`, `signature not required`, `5 enabled`, `Customers`, `Licence`), theme switch to dark, sign-out, and removal. Pass on the target build (52s) and on the installed exe (103s); screenshots land in the `-OutDir` directory (default `%TEMP%\netcore-manager-ui-smoke`). Silent install of the NSIS installer (`/S`) exited 0 in 39s: `netcore-manager.exe` (208,238,678 bytes), `WebView2Loader.dll` (160,880 bytes) and `uninstall.exe` (81,002 bytes) in `%LOCALAPPDATA%\NetCore OS Manager`, with an `HKCU` Add/Remove entry (`NetCore OS Manager` 1.0.0, publisher `netcore`; installer `NotSigned`). Silent uninstall (`/S`) exited 0, removed the install directory within 16s and the Add/Remove entry; the NSIS script leaves the install-path key `HKCU\Software\netcore\NetCore OS Manager` and the WebView2 profile at `%LOCALAPPDATA%\os.netcore.manager` behind (removed by hand in this test) |
 | Central platform console | `web/central.html` is a second Vite entry over the same design system: sign-in (Central address, username, password), Overview, Businesses, BusinessDetail, Plans, Licences, Billing, Payments, Routers, Support, Users, Audit, Settings. `npm run e2e:central` runs Playwright against the real `netcore-central` binary (ports 19094/4174) and the built console. It signs in through the form, onboards a business, creates a Professional plan, issues and downloads a signed licence (asserts a 128-hex signature and the offline claims), invoices Ksh 5,000, records a manual payment to zero balance, reads and resolves a support ticket body, creates a business admin, reloads to prove a setting persisted, and finds `license.issued` and `invoice.payment_recorded` in the audit log. Zero console errors; local run 2.0m |
 | Central defect fixed: issue response shape | `POST /licenses` returned only `{id, claims, signature}` while `GET /licenses/:id` returns the full row. The console set that object as the selected licence and rendered `<Badge value={selected.status}>`; `undefined.replace` threw during render and React unmounted the whole page. The endpoint now returns the same shape as the GET, and `Badge` returns nothing for an absent value instead of crashing. Caught by the Central browser suite (blank screenshot, trace page error `Cannot read properties of undefined (reading 'replace')`) |
 | Central defect fixed: Settings draft wiped by mount-time load | `Settings.tsx` cleared the edit draft (`setEdits({})`) inside `load()`, which runs on mount. The initial `GET /settings` could resolve after the operator started typing and silently reset the draft, leaving `Save` disabled (`Save 0 change(s)`) — the Central browser suite timed out 180s at that click. `load()` no longer touches the draft; it clears only after a successful save. The spec now waits for the seeded `platform_currency` row before typing. Re-run `e2e:central` 1 passed (2.1m) |
@@ -51,11 +55,12 @@ not built, tested, or booted, it says so.
   served requests on this host.
 - PostgreSQL CI jobs: `.github/workflows/ci.yml` has a `postgres` job that
   applies the schema and runs the RLS suite against a `postgres:18` service,
-  and a `console` job that provisions a `postgres:18` service, creates a
+  a `console` job that provisions a `postgres:18` service, creates a
   separate database per Playwright suite with the schema and role bootstrap,
-  and runs both browser suites with `NETCORE_CENTRAL_DATABASE_URL`. Neither
-  job has executed on a runner yet; the local Windows runs are the evidence
-  above.
+  and runs both browser suites with `NETCORE_CENTRAL_DATABASE_URL`, and a
+  `manager` job that runs `npm ci`, `npm run typecheck` and `npm run build`
+  in `manager/ui`. None of these jobs has executed on a runner yet; the
+  local Windows runs are the evidence above.
 - Central in production conditions: verified TLS and per-role connection pools
   are proven on a throwaway cluster (`scripts/test-central-tls-pool.ps1`), and
   production mode (`NETCORE_DEV` unset) refuses database URLs without
@@ -67,13 +72,19 @@ not built, tested, or booted, it says so.
   Windows with the same locations and proxy rules. The OpenWrt package build,
   `user nobody nogroup`, and the `/www/netcore` installation path have not
   run on a router.
+- Windows manager installer: the debug, unsigned NSIS installer was verified
+  on this host by silent install, the UI smoke against the installed exe and
+  silent uninstall. It has not run on a clean Windows machine; the
+  release-profile build and code signing have not been done.
 
 ## Not built
 
 - No bootable image exists in this tree. The ImageBuilder script and CI
   workflow are written; neither has run.
-- Windows manager (Tauri): source not yet written; the local installer build
-  is blocked on the host (see below).
+- Signed or release-profile Windows manager installer: only the `--debug`
+  NSIS installer exists; it is unsigned (no code-signing certificate), and
+  `npm.cmd run desktop:build` without `--debug` has not been run on this
+  2-core host.
 - CI: the `postgres:18` and `console` jobs are written but have never run on a
   runner.
 - Hardware throughput and long-run stability: untested, no target device.
@@ -83,7 +94,8 @@ not built, tested, or booted, it says so.
 | Item | Blocker |
 | --- | --- |
 | Bootable `.img` / `.iso` and BIOS/UEFI boot tests | No Linux host, no WSL (virtualization disabled in firmware), no admin rights. ImageBuilder cannot run on Windows. |
-| `NetCore-OS-Manager-Setup.exe` | Needs MSVC Build Tools and WebView2; installing either requires elevation. A GNU build of Tauri is not a supported target combination for the Windows installer. |
+| Code-signed Windows manager installer | The debug NSIS installer builds and installs on this host, but signing needs a code-signing certificate that is not available here. |
+| Installed-app test on a clean Windows machine | No clean Windows VM on this host; the installer was tested by silent install, UI smoke and silent uninstall on this host only. |
 | Live PayWave / M-Pesa / Ego SMS verification | No merchant credentials, no provider endpoint contracts. Adapters ship disabled and refuse to fabricate a confirmation. |
 | 50 Mbps throughput and long-run stability testing | No target router hardware. Results from a 2-core Celeron laptop would be meaningless. |
 
@@ -119,10 +131,12 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Run the `postgres` and `console` CI jobs (RLS plus both Playwright suites)
-   on a Linux runner and record the first green result. No remote is
-   configured here, so the jobs are written and not yet executed.
+1. Run the `postgres`, `console` and `manager` CI jobs (RLS, both Playwright
+   suites, manager UI build) on a Linux runner and record the first green
+   result. No remote is configured here, so the jobs are written and not yet
+   executed.
 2. Run the image workflow on a Linux runner, boot the result, and record the
    checksum and boot log here.
-3. Write the Tauri Windows manager source. Building the installer stays
-   blocked on this host (no MSVC/WebView2, no elevation).
+3. Sign the Windows manager installer with a code-signing certificate, run a
+   release-profile build, and drive the installed app on a clean Windows
+   machine against a LAN router.

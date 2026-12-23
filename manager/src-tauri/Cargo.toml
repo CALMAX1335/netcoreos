@@ -1,0 +1,23 @@
+[package]
+name = "netcore-manager"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "NetCore OS Manager for Windows"
+
+# The Tauri shell is deliberately detached from the backend workspace: it
+# carries the Tauri/WebView2 build stack and its own Cargo.lock, while the
+# backend gate stays lightweight and green. The shared logic lives in
+# `netcore-manager-core`, which is a workspace member and is tested with the
+# rest of the backend.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+netcore-manager-core = { path = "../../backend/crates/netcore-manager-core" }

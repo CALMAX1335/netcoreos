@@ -304,7 +304,86 @@ create a business admin, persist a setting across a reload, and find the
 matching audit entries. It fails on any console error. The CI `console` job
 runs it after the paid router suite.
 
-## 6. CLI
+## 6. NetCore OS Manager (Windows desktop)
+
+The manager is a Tauri 2 desktop client for an operator with a few NetCore OS
+routers on a LAN. It keeps a local router list, checks that each router is
+reachable, signs in to one router at a time, shows system status and licence
+state, and opens the full router console in the default browser. Its source
+is in three parts:
+
+- `manager/ui` — React 18, Vite 5, TypeScript (dev server on port 5175);
+- `manager/src-tauri` — the Tauri 2 shell, commands and capabilities;
+- `backend/crates/netcore-manager-core` — the router list store, URL rules
+  and agent HTTP client. It is a workspace member, so the backend gate tests
+  it like any other crate.
+
+Core checks and a live smoke against a real agent (mock adapter, Community):
+
+```powershell
+cd backend
+cargo test -p netcore-manager-core
+cargo clippy -p netcore-manager-core --all-targets -- -D warnings
+cargo build -p netcore-manager-core --example manager_probe
+cd ..
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-manager-core.ps1 `
+  -ProbeExe D:\netcore-target\debug\examples\manager_probe.exe `
+  -AgentExe D:\netcore-target\debug\netcore-agent.exe
+```
+
+The smoke starts a throwaway agent, generates a password and passes it in
+the environment, and runs the manager's own client through health, login,
+status, licence, logout, and a revoked-token refusal (HTTP 401).
+
+The UI builds on any host with Node 20+:
+
+```powershell
+cd manager\ui
+npm.cmd install
+npm.cmd run typecheck
+npm.cmd run build        # writes manager\ui\dist
+```
+
+Icons are rendered from the same mark as `branding/mark.svg` by a script
+(no SVG renderer needed):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\make-manager-icons.ps1
+```
+
+The Tauri shell builds on Windows with either the MSVC or GNU Rust toolchain;
+this host built it with `x86_64-pc-windows-gnu` and MinGW-w64. It needs
+Node 20+ (the Tauri CLI 2 is a devDependency in `manager/package.json`), the
+WebView2 runtime, and NSIS for the bundle step (Tauri downloads NSIS itself).
+From `manager/`:
+
+```powershell
+npm.cmd ci
+npm.cmd run desktop:build -- --debug   # or: npm.cmd run desktop:build for release
+```
+
+That runs `npm run build` in `ui/`, embeds `ui/dist` into the exe, and writes
+the NSIS installer to `<target>\debug\bundle\nsis\NetCore OS Manager_1.0.0_x64-setup.exe`
+(`<target>` is `CARGO_TARGET_DIR` when set, otherwise `manager\src-tauri\target`).
+The window then loads `http://tauri.localhost/` through Tauri's custom
+protocol. A plain `cargo build` in `manager/src-tauri` is dev mode and expects
+the Vite dev server at `http://localhost:5175`.
+
+The installer produced on this host is unsigned (no code-signing
+certificate). `scripts\smoke-manager-ui.ps1` drives the built exe over
+WebView2 remote debugging against a real `netcore-agent.exe` (`-ManagerExe`,
+`-AgentExe`); it covers add, reachability probe, sign-in, status, licence,
+theme, sign-out and remove. Build details and host status are in
+`manager/README.md` and `DEVELOPMENT-STATUS.md`.
+
+What the manager stores: `routers.json` in the app config directory
+(`os.netcore.manager` on Windows), holding names and base URLs only. A
+corrupt file is moved aside to `routers.corrupt-<unix>`, not silently
+dropped. Usernames and passwords are used only for the sign-in call; session
+tokens live in the Tauri process memory, are never written to disk and
+disappear when the app exits. See `manager/README.md`.
+
+## 7. CLI
 
 ```bash
 ./target/release/netcore --url http://127.0.0.1:8080 login --username admin
@@ -320,7 +399,7 @@ The session token is stored in the user's config directory, not a password.
 XChaCha20-Poly1305 encrypted file. `scripts/smoke-e2e.ps1` exercises these
 commands against a live licensed agent.
 
-## 7. Build a bootable image (Linux only)
+## 8. Build a bootable image (Linux only)
 
 The ImageBuilder script refuses to run on Windows. On a Linux host:
 
@@ -342,7 +421,7 @@ The CI workflow `.github/workflows/image.yml` runs the same script on an
 Ubuntu runner and checks that each `.img.gz` is really gzip. It still does not
 boot the image.
 
-## 8. First boot on hardware
+## 9. First boot on hardware
 
 1. Write the `.img` to the target disk (not to the USB stick you are booting
    from).

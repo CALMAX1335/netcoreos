@@ -46,6 +46,26 @@ jobs:
           name: netcore-console
           path: web/dist
 
+  manager:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: manager/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: manager/ui/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netcore-manager-ui
+          path: manager/ui/dist
+
   schema:
     runs-on: ubuntu-24.04
     steps:

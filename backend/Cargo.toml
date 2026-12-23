@@ -6,6 +6,7 @@ members = [
     "crates/netcore-agent",
     "crates/netcore-central",
     "crates/netcore-cli",
+    "crates/netcore-manager-core",
 ]
 
 [workspace.package]

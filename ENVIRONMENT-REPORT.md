@@ -92,7 +92,8 @@ A user-scoped, no-admin toolchain is installed under
 
 MSVC Build Tools are **not** installed and cannot be installed without
 elevation. The Rust GNU host is used instead. This is sufficient for the
-router backend, Central backend and CLI.
+router backend, Central backend, CLI, and the Tauri manager shell (built with
+the GNU toolchain against the WebView2 runtime already present).
 
 ## 6. What can and cannot be produced on this host
 
@@ -104,7 +105,7 @@ router backend, Central backend and CLI.
 | Branding assets (SVG) | Yes | authored in-repo |
 | OpenWrt image (`.iso`, `.img`, `.img.gz`) | **No** | Linux host or CI runner |
 | BIOS/UEFI boot verification | **No** locally | QEMU on Linux/CI, then hardware |
-| Windows Manager installer | **No** | requires MSVC + WebView2 + NSIS |
+| Windows Manager installer | Yes, debug and unsigned | GNU Rust + WebView2 + Tauri CLI via npm; NSIS fetched by the CLI |
 | Live payment / SMS verification | **No** | requires merchant credentials |
 | Hardware throughput testing | **No** | requires the target x86-64 box and a 50 Mbps line |
 
@@ -129,7 +130,7 @@ router backend, Central backend and CLI.
 **CI**
 
 - GitHub Actions `ubuntu-24.04` runner, 4-core. Workflow
-  `.github/workflows/build-image.yml` runs the same script used on a build host.
+  `.github/workflows/image.yml` runs the same script used on a build host.
   Artifacts are unsigned until a release key is provisioned.
 
 ## 8. Missing dependencies and next actions
@@ -137,7 +138,8 @@ router backend, Central backend and CLI.
 | Missing | Blocks | Next action |
 |---|---|---|
 | Linux build host or CI | ISO/IMG | Provision the host above, or enable Actions |
-| MSVC Build Tools + WebView2 | Manager `.exe` | Elevated install on a Windows build machine |
+| Code-signing certificate | signed Manager installer and updates | Provision a certificate; sign the NSIS installer on a build machine |
+| Clean Windows VM / LAN router | installed-app verification | Install the unsigned installer on a clean VM and drive it against a real router |
 | QEMU + OVMF | boot test | Install on the Linux host; run `tests/installer/boot-test.sh` |
 | PayWave Express credentials | live payments | Merchant account + documented endpoint set |
 | M-Pesa Daraja credentials | live STK push | Safaricom developer account, sandbox first |

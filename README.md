@@ -19,19 +19,24 @@ manage businesses, plans, licences, routers, SMS credits and revenue.
 
 ```text
 NETCORE-OS/
-  backend/            Rust workspace: core domain, router API, Central API, CLI
+  backend/            Rust workspace: core domain, router API, Central API, CLI,
+                      manager core (request/response logic for the Windows app)
   web/                React + TypeScript console served by the router
+  manager/            Windows desktop manager: Tauri 2 shell + React UI
   openwrt/            ImageBuilder script, procd init, first-boot defaults, package Makefile
   branding/           Original SVG identity
   database/           Router (SQLite) and Central (PostgreSQL) schema migrations
   docs/               API reference and install guide
   .github/workflows/  CI and the manual image build
-  releases/           Build artifacts and checksums (generated; not present yet)
+  releases/           Build artifacts and checksums (Windows installer and
+                      SHA256SUMS.txt; the installer binary is gitignored)
 ```
 
-The Windows manager is not in this tree yet. It is listed in
-`DEVELOPMENT-STATUS.md` as work that has not been built, not as work that
-exists.
+The Windows manager is in `manager/` (Tauri 2 shell and React UI) with its
+shared logic in `backend/crates/netcore-manager-core`. On this Windows host
+it compiles and links with the GNU Rust toolchain, embeds the UI over Tauri's
+custom protocol, and bundles a debug NSIS installer (unsigned). See
+`manager/README.md` and `DEVELOPMENT-STATUS.md`.
 
 ## Build
 
@@ -51,13 +56,18 @@ The agent's HTTP surface can be checked without a router:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-agent.ps1
 ```
 
-Three smoke scripts exist: `smoke-agent.ps1` (Community router surface on
-SQLite), `smoke-central-pg.ps1` (Central on a throwaway PostgreSQL cluster:
-platform billing and tenant isolation, with `-Playwright -Paid` for both
-browser suites), and `smoke-e2e.ps1` (Central signs a licence, the agent
-verifies it offline, paid modules unlock, and the CLI operates the router; it
-also starts a throwaway PostgreSQL cluster). Two database tests use throwaway
-clusters too: `test-postgres-rls.ps1` (schema, role bootstrap and the RLS and
+Smoke scripts exist: `smoke-agent.ps1` (Community router surface on SQLite),
+`smoke-central-pg.ps1` (Central on a throwaway PostgreSQL cluster: platform
+billing and tenant isolation, with `-Playwright -Paid` for both browser
+suites), and `smoke-e2e.ps1` (Central signs a licence, the agent verifies it
+offline, paid modules unlock, and the CLI operates the router; it also starts
+a throwaway PostgreSQL cluster). `smoke-manager-core.ps1` drives the Windows
+manager's agent client (`netcore-manager-core`) against a real agent: health,
+login, status, licence, logout and refusal of the revoked token.
+`smoke-manager-ui.ps1` drives the built Manager window over WebView2 remote
+debugging against a real agent: add router, probe, sign-in, status, licence,
+theme, sign-out and remove. Two database tests use throwaway clusters too:
+`test-postgres-rls.ps1` (schema, role bootstrap and the RLS and
 definer-function suites) and `test-central-tls-pool.ps1` (verified TLS,
 per-role connection pools and their startup refusals, with `NETCORE_DEV`
 unset). Each uses throwaway directories and process-scoped PowerShell flags.
