@@ -73,8 +73,10 @@ AGENT="$ROOT/openwrt/overlay/usr/sbin/netcore-agent"
 file "$AGENT" | grep -q 'ELF' || die "$AGENT is not a Linux ELF binary"
 
 # Base packages. Core networking only; nothing commercial is required to boot.
+# dnsmasq-full replaces the default dnsmasq package; -dnsmasq removes the
+# default so the two do not clash over the same files.
 PACKAGES=""
-PACKAGES="$PACKAGES base-files ca-bundle dnsmasq-full dropbear firewall4"
+PACKAGES="$PACKAGES base-files ca-bundle -dnsmasq dnsmasq-full dropbear firewall4"
 PACKAGES="$PACKAGES ip-full ipset iptables-nft nftables"
 PACKAGES="$PACKAGES kmod-nft-core kmod-nft-nat kmod-nft-offload"
 PACKAGES="$PACKAGES kmod-wireguard wireguard-tools"
