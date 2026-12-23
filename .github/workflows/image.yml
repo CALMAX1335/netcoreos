@@ -72,10 +72,34 @@ jobs:
 
       - name: Verify image structure
         run: |
-          set -e
+          set -euo pipefail
           ls -lh dist/
-          for f in dist/netcore-os-*/*.img.gz; do gzip -t "$f"; done
-          echo "checked $(ls dist/netcore-os-*/*.img.gz | wc -l) image(s)"
+          mapfile -t images < <(find dist/netcore-os-* -maxdepth 1 -type f -name '*.img.gz' | sort)
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "no .img.gz artifacts found" >&2
+            exit 1
+          fi
+          for f in "${images[@]}"; do
+            set +e
+            output="$(gzip -t "$f" 2>&1)"
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ]; then
+              :
+            elif [ "$status" -eq 2 ] && printf '%s\n' "$output" | grep -q 'decompression OK, trailing garbage ignored'; then
+              # OpenWrt appends sysupgrade metadata behind the gzip payload;
+              # this warning is expected. Confirm the trailer magic below.
+              trailer="$(tail -c 16 "$f" | head -c 4)"
+              if [ "$trailer" != "FWx0" ]; then
+                echo "unexpected trailing data (not an OpenWrt fwtool trailer): $f" >&2
+                exit 1
+              fi
+            else
+              printf '%s\n' "$output" >&2
+              exit "$status"
+            fi
+          done
+          echo "checked ${#images[@]} image(s)"
 
       - name: Write build notes
         run: |
