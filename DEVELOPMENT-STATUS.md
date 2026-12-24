@@ -11,7 +11,8 @@ not built, tested, or booted, it says so.
 | Unit tests | `cargo test --workspace` — 81 passed, 0 failed: 42 core, 15 api, 5 agent, 4 central, 15 manager-core |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` finished with no warnings |
 | Formatting | `cargo fmt --all -- --check` clean (rustfmt 1.11.0) |
-| GitHub Actions CI | Repository pushed to `github.com/CALMAX1335/netcoreos`; run #1 (`51272419037`) on `872b5b1` against hosted `ubuntu-24.04` concluded `success`: `rust` 81s, `web` 22s, `manager` 21s, `schema` 17s, `postgres` 18s, `console` 135s. All six jobs green (`https://github.com/CALMAX1335/netcoreos/actions/runs/51272419037`) |
+| GitHub Actions CI | Repository pushed to `github.com/CALMAX1335/netcoreos`; run #1 (`51272419037`) on `872b5b1` against hosted `ubuntu-24.04` concluded `success`: `rust` 81s, `web` 22s, `manager` 21s, `schema` 17s, `postgres` 18s, `console` 135s. All six jobs green (`https://github.com/CALMAX1335/netcoreos/actions/runs/51272419037`). Runs #2–#7 also concluded `success`; run #7 (`51282255530`) on `aa1db96` covers the Manager uninstall hook commit |
+| OpenWrt image build (CI) | Manual `image` workflow run #6 (`51277155059`, `https://github.com/CALMAX1335/netcoreos/actions/runs/51277155059`) on `b14f592`, hosted `ubuntu-24.04`: cross-compiled `netcore-agent` for `x86_64-unknown-linux-musl`, built the console, verified the 24.10.0 x86/64 ImageBuilder archive against repo variable `OPENWRT_SHA256` (`4e47c644057f9e7b62d14c89cbb505549644819f307bd950d60cb773a7e2098a`), and ran `openwrt/imagebuilder/build.sh`. Output: six `.img.gz` files under `netcore-os-24.10.0-generic/` — ext4-combined (21,035,884 bytes), ext4-combined-efi (21,228,554), ext4-rootfs (14,892,059), squashfs-combined (18,151,120), squashfs-combined-efi (18,347,202), squashfs-rootfs (12,009,793) — plus a 5,049-byte package manifest (includes `dnsmasq-full 2.93-r1`) and `BUILD-NOTES.txt`. Verify step passed all six: `gzip -t` exits 0 or 2 with `decompression OK, trailing garbage ignored`, accepted only when the final 16-byte trailer starts with `FWx0` (OpenWrt sysupgrade metadata); any other gzip error fails. Uploaded as artifact `netcore-os-image` (id 17637739413, 104,927,896 bytes zipped, zip SHA-256 `0cdef0f3af295d32421af847007925e6aa361fd762a7af133e256cc6c7bce8b5`, 30-day retention); file checksums in `releases/openwrt/24.10.0-x86-64-SHA256SUMS.txt` (re-verified on download, all eight files match). **Not booted**: the workflow verifies structure only |
 | Agent HTTP smoke | `scripts/smoke-agent.ps1` against the built binary: health, wrong password rejected 401, login, `/auth/me` reports Community on the mock adapter, interfaces and status readable, a paid module refused 403 `feature_not_entitled`, anonymous request rejected 401, logout revokes the session |
 | Central gate on PostgreSQL | `scripts/smoke-central-pg.ps1` against the built binary on a throwaway PostgreSQL 18.1 cluster: owner login, plan, two businesses, invoice, manual payment, idempotent replay, overpayment refused 409, `mpesa_stk` refused 422, second business gets 404 on the first business's invoice read and payment, licence issued with a 64-byte Ed25519 signature. Also proves the public-key shape (ed25519, 64 hex), business detail returns `licence=professional subscriptions=1`, dashboard totals (`mrr=250000 outstanding=4000`), a settings write/read round-trip, a support ticket body read and resolution, and a cross-tenant ticket read refused 404 |
 | End-to-end licence chain | `scripts/smoke-e2e.ps1`: Central signs a Professional licence, the agent starts with `NETCORE_LICENSE_FILE` and `NETCORE_LICENSE_PUBKEY`, verifies the signature offline, and reports edition `professional` with 13 modules. No online check. |
@@ -65,6 +66,10 @@ not built, tested, or booted, it says so.
   Windows with the same locations and proxy rules. The OpenWrt package build,
   `user nobody nogroup`, and the `/www/netcore` installation path have not
   run on a router.
+- OpenWrt images: the CI-built `.img.gz` files from `image` run #6 are
+  structure-verified (gzip payload and OpenWrt `FWx0` trailer) and kept in
+  the `netcore-os-image` artifact; they have never been booted. No Linux,
+  QEMU or hardware boot host was available.
 - Windows manager installer: the debug, unsigned NSIS installer (with the
   uninstall cleanup hook) was verified on this host by
   `scripts/test-manager-installer.ps1`, the UI smoke against the installed
@@ -74,8 +79,8 @@ not built, tested, or booted, it says so.
 
 ## Not built
 
-- No bootable image exists in this tree. The ImageBuilder script and the
-  manual `image` workflow are written; neither has run yet.
+- Booted OpenWrt image: the CI artifact is structure-verified only; no boot
+  test has run.
 - Signed or release-profile Windows manager installer: only the `--debug`
   NSIS installer exists; it is unsigned (no code-signing certificate), and
   `npm.cmd run desktop:build` without `--debug` has not been run on this
@@ -86,15 +91,16 @@ not built, tested, or booted, it says so.
 
 | Item | Blocker |
 | --- | --- |
-| Bootable `.img` / `.iso` and BIOS/UEFI boot tests | No Linux host, no WSL (virtualization disabled in firmware), no admin rights. ImageBuilder cannot run on Windows. |
+| BIOS/UEFI boot test of the CI-built `.img.gz` images | Images build and verify structure on the hosted Ubuntu runner, but nothing here can boot them: no Linux host, no WSL (virtualization disabled in firmware), no admin rights, no QEMU. |
 | Code-signed Windows manager installer | The debug NSIS installer builds and installs on this host, but signing needs a code-signing certificate that is not available here. |
 | Installed-app test on a clean Windows machine | No clean Windows VM on this host; the installer was tested by silent install, UI smoke and silent uninstall on this host only. |
 | Live PayWave / M-Pesa / Ego SMS verification | No merchant credentials, no provider endpoint contracts. Adapters ship disabled and refuse to fabricate a confirmation. |
 | 50 Mbps throughput and long-run stability testing | No target router hardware. Results from a 2-core Celeron laptop would be meaningless. |
 
-None of these are worked around by fake artefacts. There is no image in this
-tree. If a file claims to be bootable, it was built somewhere else and its
-checksum belongs in `dist/`.
+None of these are worked around by fake artefacts. The CI-built images are in
+the `netcore-os-image` artifact (not in this tree) and are structure-verified
+only, never booted. Any file claimed to be bootable needs a recorded boot log
+and its checksum in `releases/`.
 
 ## Correctness rules this codebase holds itself to
 
@@ -124,10 +130,9 @@ checksum belongs in `dist/`.
 
 ## Next
 
-1. Run the manual `image` workflow on GitHub Actions, download the image
-   artifact, record its checksum, then boot it on Linux/QEMU or hardware and
-   record the boot log here. The workflow verifies structure only; it does
-   not boot the image.
-2. Run a release-profile Windows manager build, sign the installer with a
-   code-signing certificate, and drive the installed app on a clean Windows
-   machine against a LAN router.
+1. Boot a CI-built image (artifact from `image` run #6, checksums in
+   `releases/openwrt/24.10.0-x86-64-SHA256SUMS.txt`) on a Linux/QEMU host or
+   the target router and record the boot log here. Blocked on this host; the
+   workflow verifies structure only and does not boot the image.
+2. Sign the Windows manager installer with a code-signing certificate and
+   drive the installed app on a clean Windows machine against a LAN router.

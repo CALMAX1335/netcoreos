@@ -1,0 +1,15 @@
+# NetCore OS 24.10.0 x86/64 image artifact, GitHub Actions image workflow run #6.
+# Run: https://github.com/CALMAX1335/netcoreos/actions/runs/51277155059 (commit b14f592)
+# Artifact: netcore-os-image (id 17637739413), zip 104,927,896 bytes,
+#   sha256 0cdef0f3af295d32421af847007925e6aa361fd762a7af133e256cc6c7bce8b5
+# Verify step: gzip payload plus trailing OpenWrt FWx0 metadata trailer.
+# NOT booted: these images are structure-verified only.
+# Paths are relative to the extracted artifact root.
+b59a78a87b242f9a162cfa1331296568ce1bef957da5f2b28c2fecfecb3653d9  BUILD-NOTES.txt
+220cfb71cc1c8f3254762b562272e448f6954caece42f286d810cdffdace9a3c  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-ext4-combined-efi.img.gz
+d42cb30efbd0d5713dd4cd21b16ce961c4af0ccb0080d1cabbbde050a92634f9  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-ext4-combined.img.gz
+49215a666003f2d573d525f01bb238a4a5f01fa2e4ed968598b1b5eb1cf35249  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-ext4-rootfs.img.gz
+3b7918874ff98e13c9067d6f786b34536de3142766110d6c82199449382bc325  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-squashfs-combined-efi.img.gz
+3914d574cc7965ecfcba5f9799dfd46858f0ccb677f4c8e11dd4fab1080879cd  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-squashfs-combined.img.gz
+c6ca737f4ecc10155986389023680696adce8049e055b981637466ef39f8d176  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic-squashfs-rootfs.img.gz
+e9bb61fca0540104387965ff90072f4b984b96eb48dba81bbfbf8be984eb9269  netcore-os-24.10.0-generic/openwrt-24.10.0-netcore-x86-64-generic.manifest

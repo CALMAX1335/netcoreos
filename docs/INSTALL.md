@@ -430,9 +430,14 @@ Artefacts are written to `dist/netcore-os-<version>-<profile>/`. The script
 does not boot them. Boot verification must be recorded in
 `DEVELOPMENT-STATUS.md` before any file is described as bootable.
 
-The CI workflow `.github/workflows/image.yml` runs the same script on an
-Ubuntu runner and checks that each `.img.gz` is really gzip. It still does not
-boot the image.
+The CI workflow `.github/workflows/image.yml` (manual trigger) runs the same
+script on an Ubuntu runner. Run #6 (`51277155059`, commit `b14f592`) built
+six `.img.gz` images for x86/64 generic and verified each one's gzip payload
+plus the trailing OpenWrt `FWx0` metadata trailer; the files are uploaded as
+the `netcore-os-image` artifact (per-file checksums in
+`releases/openwrt/24.10.0-x86-64-SHA256SUMS.txt`). The workflow does not boot
+the image; boot verification is still required before calling an image
+bootable.
 
 ## 9. First boot on hardware
 

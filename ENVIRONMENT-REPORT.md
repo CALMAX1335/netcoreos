@@ -131,13 +131,18 @@ the GNU toolchain against the WebView2 runtime already present).
 
 - GitHub Actions `ubuntu-24.04` runner, 4-core. Workflow
   `.github/workflows/image.yml` runs the same script used on a build host.
-  Artifacts are unsigned until a release key is provisioned.
+  Artifacts are unsigned until a release key is provisioned. Image workflow
+  run #6 (`51277155059`, commit `b14f592`) built six x86/64 `.img.gz` images
+  and uploaded them as artifact `netcore-os-image` (zip 104,927,896 bytes,
+  30-day retention); per-file SHA-256 checksums are in
+  `releases/openwrt/24.10.0-x86-64-SHA256SUMS.txt`. Structure verified (gzip
+  plus OpenWrt `FWx0` trailer); not booted.
 
 ## 8. Missing dependencies and next actions
 
 | Missing | Blocks | Next action |
 |---|---|---|
-| Linux boot host (Actions runner active) | ISO/IMG boot verification | Run the manual `image` workflow on GitHub Actions, then boot the artifact on a Linux/QEMU host or hardware |
+| Linux boot host (Actions runner active) | ISO/IMG boot verification | The image workflow has built the artifact (run #6); boot it on a Linux/QEMU host or hardware and record the result |
 | Code-signing certificate | signed Manager installer and updates | Provision a certificate; sign the NSIS installer on a build machine |
 | Clean Windows VM / LAN router | installed-app verification | Install the unsigned installer on a clean VM and drive it against a real router |
 | QEMU + OVMF | boot test | Install on the Linux host; run `tests/installer/boot-test.sh` |

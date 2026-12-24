@@ -183,9 +183,16 @@ overlay; the console bundle goes to `/www/netcore`. The ImageBuilder script
 refuses to run on anything but Linux and refuses to build if the agent binary
 is missing or not an ELF.
 
-No image exists in this tree. The CI workflow
-(`.github/workflows/image.yml`, manual trigger) builds one on a Linux runner
-and verifies gzip integrity; it has not run yet and does not boot it.
+No image is stored in this tree. The manual CI workflow
+(`.github/workflows/image.yml`) builds the images on a Linux runner. Run #6
+(`51277155059`, commit `b14f592`) produced six `.img.gz` files for x86/64
+generic (ext4 and squashfs; combined, combined-efi and rootfs), each accepted
+by the verify step only when `gzip -t` passes or exits 2 with
+`decompression OK, trailing garbage ignored` (OpenWrt sysupgrade metadata)
+and the final 16-byte trailer starts with `FWx0`. The artifact
+`netcore-os-image` carries the files; per-file checksums are recorded in
+`releases/openwrt/24.10.0-x86-64-SHA256SUMS.txt`. The workflow does not boot
+the images; boot verification is still outstanding.
 
 ## 8. Security model
 
