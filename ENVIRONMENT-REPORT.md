@@ -105,7 +105,7 @@ the GNU toolchain against the WebView2 runtime already present).
 | Branding assets (SVG) | Yes | authored in-repo |
 | OpenWrt image (`.iso`, `.img`, `.img.gz`) | **No** | Linux host or CI runner |
 | BIOS/UEFI boot verification | **No** locally | QEMU on Linux/CI, then hardware |
-| Windows Manager installer | Yes, debug and unsigned | GNU Rust + WebView2 + Tauri CLI via npm; NSIS fetched by the CLI |
+| Windows Manager installer | Yes, release and debug profiles, unsigned | GNU Rust + WebView2 + Tauri CLI via npm; NSIS fetched by the CLI |
 | Live payment / SMS verification | **No** | requires merchant credentials |
 | Hardware throughput testing | **No** | requires the target x86-64 box and a 50 Mbps line |
 

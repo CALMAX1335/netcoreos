@@ -109,8 +109,10 @@ Outputs land under the Cargo target directory (`CARGO_TARGET_DIR` if set,
 otherwise `manager/src-tauri/target`):
 
 ```text
-<target>\debug\netcore-manager.exe
+<target>\debug\netcore-manager.exe            (debug, unoptimized)
 <target>\debug\bundle\nsis\NetCore OS Manager_1.0.0_x64-setup.exe
+<target>\release\netcore-manager.exe          (release profile)
+<target>\release\bundle\nsis\NetCore OS Manager_1.0.0_x64-setup.exe
 ```
 
 Tauri names the installer `<productName>_<version>_x64-setup.exe`; the spaces
@@ -189,7 +191,15 @@ profile, silent uninstall exit 0 and no residue (install directory,
 Add/Remove key, install-path key, `netcore` parent key, WebView2 profile,
 shortcuts, roaming data). `scripts\smoke-manager-ui.ps1` passes end to end
 against a real `netcore-agent.exe`, both on the target build and on the
-installed exe (followed by silent uninstall with no residue). A
-release-profile build and code signing have not been done; the installer
-has not been tried on a clean Windows machine or against a hardware router.
-See `DEVELOPMENT-STATUS.md` for the exact state.
+installed exe (followed by silent uninstall with no residue).
+`npm.cmd run desktop:build` without `--debug` (release profile) finished in
+52m15s: `release\netcore-manager.exe` 25,351,215 bytes and the unsigned
+release NSIS installer 4,986,890 bytes (4.76 MiB), SHA-256
+`38A2E5DFDC1A3A9CCCAB008DD84269CE09186E7783D21DCA0E912577E80E6980`.
+`scripts\test-manager-installer.ps1` passes on the release installer from a
+clean baseline, and the installed release exe passes
+`scripts\smoke-manager-ui.ps1` with silent uninstall leaving no residue.
+`releases/windows/` carries this release installer and its checksum. Code
+signing has not been done; the installer has not been tried on a clean
+Windows machine or against a hardware router. See `DEVELOPMENT-STATUS.md`
+for the exact state.

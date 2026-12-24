@@ -370,8 +370,13 @@ The window then loads `http://tauri.localhost/` through Tauri's custom
 protocol. A plain `cargo build` in `manager/src-tauri` is dev mode and expects
 the Vite dev server at `http://localhost:5175`.
 
-The installer produced on this host is unsigned (no code-signing
-certificate). `scripts\smoke-manager-ui.ps1` drives the built exe over
+Both profiles produce the installer; the release build
+(`npm.cmd run desktop:build`) on this host wrote a 4,986,890-byte installer
+(SHA-256 `38A2E5DFDC1A3A9CCCAB008DD84269CE09186E7783D21DCA0E912577E80E6980`)
+from a 25,351,215-byte release exe. The installer produced on this host is
+unsigned (no code-signing certificate). `scripts\test-manager-installer.ps1`
+verifies silent install, the installed launch's profile and a zero-residue
+silent uninstall. `scripts\smoke-manager-ui.ps1` drives the built exe over
 WebView2 remote debugging against a real `netcore-agent.exe` (`-ManagerExe`,
 `-AgentExe`); it covers add, reachability probe, sign-in, status, licence,
 theme, sign-out and remove. Build details and host status are in
